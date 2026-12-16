@@ -1,0 +1,701 @@
+"""Authenticated incremental WBLE resource extractor with domain guard and local-edit safety."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+from html import escape
+import mimetypes
+from pathlib import Path, PurePosixPath
+import re
+from typing import Callable
+from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
+
+from bs4 import BeautifulSoup
+import httpx
+
+from wble_organizer.classifier import classify_resource, is_updated_sibling
+from wble_organizer.models import Course, ExtractSummary, ManifestEntry, SessionExpiredError, WbleResource
+from wble_organizer.paths import atomic_write_bytes, disambiguate_path, ensure_within_root, sanitize_filename, sha256_file
+from wble_organizer.wble_parser import is_logged_in_html, parse_course_page
+
+WBLE_HOST = "ewble-sl.utar.edu.my"
+_MAX_REDIRECT_HOPS = 5
+_HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+_MIME_EXT_OVERRIDES: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "audio/mpeg": ".mp3",
+}
+
+_CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*([^;]+)", re.IGNORECASE)
+_CD_FILENAME_RE = re.compile(r'filename\s*=\s*(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
+
+
+@dataclass
+class _FetchResult:
+    final_url: str
+    response: httpx.Response | None = None
+    external_url: str | None = None
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _today_date_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _emit_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
+    if on_progress is not None:
+        on_progress(message)
+
+
+def _content_type_of(resp: httpx.Response) -> str:
+    return resp.headers.get("content-type", "").split(";")[0].strip().lower()
+
+
+def _is_html_response(resp: httpx.Response) -> bool:
+    return _content_type_of(resp) in _HTML_CONTENT_TYPES
+
+
+def _conditional_headers_for(
+    entry: ManifestEntry | None,
+    library_root: Path,
+    target_url: str,
+) -> dict[str, str]:
+    if entry is None or entry.deleted or entry.source_url != target_url:
+        return {}
+    local_path = ensure_within_root(library_root, Path(entry.relative_path))
+    if not local_path.exists():
+        return {}
+    headers: dict[str, str] = {}
+    if entry.remote_etag:
+        headers["If-None-Match"] = entry.remote_etag
+    if entry.last_modified:
+        headers["If-Modified-Since"] = entry.last_modified
+    return headers
+
+
+def _check_wble_url_boundary(url: str) -> str | None:
+    """Raise SessionExpiredError on Moodle login URLs; return external URL if outside WBLE_HOST."""
+    parsed = urlparse(url)
+    if "/login/index.php" in parsed.path.lower():
+        raise SessionExpiredError("WBLE session expired (redirected to login page).")
+    host = (parsed.hostname or "").lower()
+    if host and host != WBLE_HOST.lower():
+        return url
+    return None
+
+
+def _fetch_with_redirect_guard(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str] | None = None,
+) -> _FetchResult:
+    """Follow up to 5 hops manually while enforcing WBLE host and login boundaries."""
+    current_url = url
+    for _ in range(_MAX_REDIRECT_HOPS + 1):
+        external = _check_wble_url_boundary(current_url)
+        if external is not None:
+            return _FetchResult(final_url=external, response=None, external_url=external)
+
+        resp = client.get(current_url, headers=headers or None, follow_redirects=False)
+        if 300 <= resp.status_code < 400 and "location" in resp.headers:
+            next_url = urljoin(current_url, resp.headers["location"].strip())
+            external = _check_wble_url_boundary(next_url)
+            if external is not None:
+                return _FetchResult(final_url=external, response=resp, external_url=external)
+            current_url = next_url
+            headers = None
+            continue
+        return _FetchResult(final_url=current_url, response=resp)
+
+    raise httpx.TooManyRedirects(f"Exceeded {_MAX_REDIRECT_HOPS} redirect hops for {url}")
+
+
+def _parse_content_disposition_filename(header_val: str | None) -> str:
+    if not header_val:
+        return ""
+    star_match = _CD_FILENAME_STAR_RE.search(header_val)
+    if star_match:
+        raw_star = star_match.group(1).strip().strip('"')
+        if "''" in raw_star:
+            _, _, encoded = raw_star.partition("''")
+            raw_star = encoded
+        candidate = PurePosixPath(unquote(raw_star).replace("\\", "/")).name
+        if candidate:
+            return candidate
+
+    match = _CD_FILENAME_RE.search(header_val)
+    if not match:
+        return ""
+    raw_name = (match.group(1) or match.group(2) or "").strip()
+    return PurePosixPath(unquote(raw_name).replace("\\", "/")).name
+
+
+def _url_basename(url: str) -> str:
+    parsed = urlparse(url)
+    path_name = PurePosixPath(unquote(parsed.path)).name
+    if path_name and not path_name.lower().endswith(".php"):
+        return path_name
+    file_params = parse_qs(parsed.query).get("file")
+    if file_params:
+        param_name = PurePosixPath(unquote(file_params[0])).name
+        if param_name and not param_name.lower().endswith(".php"):
+            return param_name
+    return ""
+
+
+def _mime_extension(content_type: str) -> str:
+    if not content_type:
+        return ""
+    if content_type in _MIME_EXT_OVERRIDES:
+        return _MIME_EXT_OVERRIDES[content_type]
+    guessed = mimetypes.guess_extension(content_type, strict=False)
+    return guessed or ""
+
+
+def _append_ext_if_missing(name: str, ext: str) -> str:
+    if not ext:
+        return name
+    if Path(name).suffix.lower() == ext.lower() or Path(name).suffix:
+        return name
+    return f"{name}{ext}"
+
+
+def _resolve_binary_filename(
+    resp: httpx.Response,
+    final_url: str,
+    fallback_title: str,
+    module_id: str,
+) -> str:
+    ext = _mime_extension(_content_type_of(resp))
+    cd_name = _parse_content_disposition_filename(resp.headers.get("content-disposition"))
+    if cd_name:
+        return sanitize_filename(_append_ext_if_missing(cd_name, ext))
+
+    url_name = _url_basename(final_url)
+    if url_name:
+        return sanitize_filename(_append_ext_if_missing(url_name, ext))
+
+    base_title = fallback_title.strip() or f"resource_{module_id}"
+    return sanitize_filename(_append_ext_if_missing(base_title, ext))
+
+
+def _extract_embedded_urls(html: str, base_url: str) -> list[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    raw_refs: list[str] = []
+
+    for frame in soup.select("frame[src]"):
+        src = str(frame.get("src") or "").strip()
+        if src and "frameset=top" not in src.lower() and "logout.php" not in src.lower():
+            raw_refs.append(src)
+
+    for iframe in soup.select("iframe[src]"):
+        src = str(iframe.get("src") or "").strip()
+        if src:
+            raw_refs.append(src)
+
+    for obj in soup.select("object[data]"):
+        data_ref = str(obj.get("data") or "").strip()
+        if data_ref:
+            raw_refs.append(data_ref)
+
+    for anchor in soup.select("a[href]"):
+        href = str(anchor.get("href") or "").strip()
+        if href and "file.php" in href.lower():
+            raw_refs.append(href)
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for ref in raw_refs:
+        resolved, _ = urldefrag(urljoin(base_url, ref))
+        if resolved not in seen:
+            seen.add(resolved)
+            urls.append(resolved)
+    return urls
+
+
+def _clean_html_body(html: str, title: str) -> bytes:
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.select("script, noscript"):
+        tag.decompose()
+
+    container = soup.select_one(".generalbox") or soup.select_one("#content") or soup.body or soup
+    if container in (soup.body, soup):
+        for chrome in container.select("#header, #footer, .navbar"):
+            chrome.decompose()
+        for logout_link in container.select('a[href*="logout.php"]'):
+            logout_link.decompose()
+
+    inner_html = container.decode_contents() if hasattr(container, "decode_contents") else str(container)
+    doc = (
+        "<!DOCTYPE html>\n"
+        "<html>\n"
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        f"  <title>{escape(title or 'WBLE Resource')}</title>\n"
+        "</head>\n"
+        "<body>\n"
+        f"{inner_html}\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    return doc.encode("utf-8")
+
+
+def _build_shortcut_payload(target_url: str) -> tuple[bytes, str]:
+    content = f"[InternetShortcut]\nURL={target_url}\n".encode("utf-8")
+    return content, ".url"
+
+
+def _resolve_new_target_path(
+    library_root: Path,
+    course_folder: str,
+    category: str,
+    filename: str,
+    module_id: str,
+    entries: dict[str, ManifestEntry],
+    key: str,
+    folder_subdir: str = "",
+) -> Path:
+    parts = [course_folder, category]
+    if folder_subdir:
+        parts.append(folder_subdir)
+    parts.append(filename)
+    target = ensure_within_root(library_root, Path(*parts))
+    rel_posix = target.relative_to(library_root).as_posix()
+
+    active_claimed = {
+        entry.relative_path.replace("\\", "/")
+        for other_key, entry in entries.items()
+        if other_key != key and not entry.deleted
+    }
+    if target.exists() or rel_posix in active_claimed:
+        target = ensure_within_root(library_root, disambiguate_path(target, module_id))
+    return target
+
+
+def _resolve_conflict_path(local_path: Path, library_root: Path, remote_sha: str) -> tuple[Path, bool]:
+    """Return `(conflict_path, already_present_with_same_hash)` for a locally edited file."""
+    date_tag = _today_date_str()
+    base_name = f"{local_path.stem} (WBLE Updated {date_tag}){local_path.suffix}"
+    candidate = ensure_within_root(library_root, local_path.with_name(base_name))
+    if not candidate.exists():
+        return candidate, False
+    if sha256_file(candidate) == remote_sha:
+        return candidate, True
+
+    index = 2
+    while True:
+        numbered_name = f"{local_path.stem} (WBLE Updated {date_tag} {index}){local_path.suffix}"
+        numbered = ensure_within_root(library_root, local_path.with_name(numbered_name))
+        if not numbered.exists():
+            return numbered, False
+        if sha256_file(numbered) == remote_sha:
+            return numbered, True
+        index += 1
+
+
+def _store_resource_bytes(
+    library_root: Path,
+    course: Course,
+    course_folder: str,
+    resource: WbleResource,
+    key: str,
+    sub_path: str,
+    source_url: str,
+    data: bytes,
+    filename: str,
+    category: str,
+    confidence: str,
+    remote_etag: str | None,
+    last_modified: str | None,
+    updated_sibling: bool,
+    entries: dict[str, ManifestEntry],
+    summary: ExtractSummary,
+    folder_subdir: str = "",
+) -> None:
+    remote_sha = _sha256_bytes(data)
+    now_iso = _utc_now_iso()
+    existing = entries.get(key)
+
+    if existing is not None:
+        if existing.deleted:
+            summary.skipped += 1
+            return
+
+        local_path = ensure_within_root(library_root, Path(existing.relative_path))
+        if local_path.exists():
+            if remote_sha == existing.original_sha256:
+                if remote_etag is not None:
+                    existing.remote_etag = remote_etag
+                if last_modified is not None:
+                    existing.last_modified = last_modified
+                summary.skipped += 1
+                return
+
+            if sha256_file(local_path) == existing.original_sha256:
+                atomic_write_bytes(local_path, data)
+                existing.original_sha256 = remote_sha
+                existing.source_url = source_url
+                existing.remote_etag = remote_etag
+                existing.last_modified = last_modified
+                existing.updated_at = now_iso
+                existing.updated_badge = True
+                summary.updated_replaced += 1
+                return
+
+            conflict_path, already_saved = _resolve_conflict_path(local_path, library_root, remote_sha)
+            if already_saved:
+                summary.skipped += 1
+                return
+            atomic_write_bytes(conflict_path, data)
+            existing.updated_at = now_iso
+            existing.updated_badge = True
+            summary.updated_conflicts += 1
+            summary.new_files.append(conflict_path.relative_to(library_root).as_posix())
+            return
+
+        atomic_write_bytes(local_path, data)
+        existing.original_sha256 = remote_sha
+        existing.source_url = source_url
+        existing.remote_etag = remote_etag
+        existing.last_modified = last_modified
+        existing.updated_at = now_iso
+        summary.downloaded += 1
+        summary.new_files.append(local_path.relative_to(library_root).as_posix())
+        return
+
+    target = _resolve_new_target_path(
+        library_root,
+        course_folder,
+        category,
+        filename,
+        resource.module_id,
+        entries,
+        key,
+        folder_subdir=folder_subdir,
+    )
+    atomic_write_bytes(target, data)
+    rel_posix = target.relative_to(library_root).as_posix()
+    entries[key] = ManifestEntry(
+        key=key,
+        module_id=resource.module_id,
+        sub_path=sub_path,
+        course_id=course.course_id,
+        title=resource.title,
+        source_url=source_url,
+        remote_etag=remote_etag,
+        last_modified=last_modified,
+        original_sha256=remote_sha,
+        category=category,
+        relative_path=rel_posix,
+        confidence=confidence,
+        user_moved=False,
+        deleted=False,
+        deleted_at=None,
+        updated_at=now_iso,
+        updated_badge=updated_sibling,
+    )
+    summary.downloaded += 1
+    summary.new_files.append(rel_posix)
+
+
+def _store_fetch_leaf(
+    client: httpx.Client,
+    library_root: Path,
+    course: Course,
+    course_folder: str,
+    resource: WbleResource,
+    target_url: str,
+    sub_path: str,
+    neighbor_categories: list[str],
+    updated_sibling: bool,
+    entries: dict[str, ManifestEntry],
+    summary: ExtractSummary,
+    folder_subdir: str = "",
+    prefetched: _FetchResult | None = None,
+) -> None:
+    key = ManifestEntry.make_key(resource.module_id, sub_path)
+    existing = entries.get(key)
+    if existing is not None and existing.deleted:
+        summary.skipped += 1
+        return
+
+    if prefetched is None:
+        cond_headers = _conditional_headers_for(existing, library_root, target_url)
+        fetch = _fetch_with_redirect_guard(client, target_url, headers=cond_headers)
+    else:
+        fetch = prefetched
+
+    if fetch.external_url is not None:
+        payload, ext = _build_shortcut_payload(fetch.external_url)
+        base_name = Path(sub_path).stem if sub_path else (resource.title.strip() or f"resource_{resource.module_id}")
+        filename = sanitize_filename(f"{base_name}{ext}")
+        category, confidence = classify_resource(resource, filename=filename, neighbor_categories=neighbor_categories)
+        _store_resource_bytes(
+            library_root=library_root,
+            course=course,
+            course_folder=course_folder,
+            resource=resource,
+            key=key,
+            sub_path=sub_path,
+            source_url=fetch.external_url,
+            data=payload,
+            filename=filename,
+            category=category,
+            confidence=confidence,
+            remote_etag=None,
+            last_modified=None,
+            updated_sibling=updated_sibling,
+            entries=entries,
+            summary=summary,
+            folder_subdir=folder_subdir,
+        )
+        return
+
+    resp = fetch.response
+    assert resp is not None
+    if resp.status_code == 304:
+        summary.skipped += 1
+        return
+    if resp.status_code >= 400:
+        summary.warnings.append(f"HTTP {resp.status_code} fetching {target_url}")
+        return
+
+    if _is_html_response(resp):
+        if not is_logged_in_html(resp.text):
+            raise SessionExpiredError("WBLE session expired while fetching resource.")
+        payload = _clean_html_body(resp.text, resource.title)
+        base_name = Path(sub_path).stem if sub_path else (resource.title.strip() or f"resource_{resource.module_id}")
+        filename = sanitize_filename(f"{base_name}.html")
+        _store_resource_bytes(
+            library_root=library_root,
+            course=course,
+            course_folder=course_folder,
+            resource=resource,
+            key=key,
+            sub_path=sub_path,
+            source_url=fetch.final_url,
+            data=payload,
+            filename=filename,
+            category="Others",
+            confidence="high",
+            remote_etag=resp.headers.get("etag"),
+            last_modified=resp.headers.get("last-modified"),
+            updated_sibling=updated_sibling,
+            entries=entries,
+            summary=summary,
+            folder_subdir=folder_subdir,
+        )
+        return
+
+    fallback_title = Path(sub_path).stem if sub_path else resource.title
+    filename = _resolve_binary_filename(resp, fetch.final_url, fallback_title, resource.module_id)
+    category, confidence = classify_resource(resource, filename=filename, neighbor_categories=neighbor_categories)
+    _store_resource_bytes(
+        library_root=library_root,
+        course=course,
+        course_folder=course_folder,
+        resource=resource,
+        key=key,
+        sub_path=sub_path,
+        source_url=fetch.final_url,
+        data=resp.content,
+        filename=filename,
+        category=category,
+        confidence=confidence,
+        remote_etag=resp.headers.get("etag"),
+        last_modified=resp.headers.get("last-modified"),
+        updated_sibling=updated_sibling,
+        entries=entries,
+        summary=summary,
+        folder_subdir=folder_subdir,
+    )
+
+
+def _allocate_sub_path(embedded_url: str, index: int, used_sub_paths: set[str]) -> str:
+    base = _url_basename(embedded_url) or f"file_{index}"
+    sanitized = sanitize_filename(base)
+    if sanitized not in used_sub_paths:
+        used_sub_paths.add(sanitized)
+        return sanitized
+
+    stem = Path(sanitized).stem
+    ext = Path(sanitized).suffix
+    counter = 2
+    while True:
+        candidate = sanitize_filename(f"{stem} ({counter}){ext}")
+        if candidate not in used_sub_paths:
+            used_sub_paths.add(candidate)
+            return candidate
+        counter += 1
+
+
+def extract_course(
+    client: httpx.Client,
+    course: Course,
+    library_root: Path,
+    entries: dict[str, ManifestEntry],
+    on_progress: Callable[[str], None] | None = None,
+) -> ExtractSummary:
+    """Incrementally extract all resources for a WBLE course into `library_root`."""
+    resolved_root = Path(library_root).resolve()
+    course_folder = sanitize_filename(course.folder_name or course.raw_title, max_len=80)
+    summary = ExtractSummary(course_id=course.course_id, downloaded=0, skipped=0, updated_replaced=0, updated_conflicts=0)
+
+    course_url = f"https://{WBLE_HOST}/course/view.php?id={course.course_id}"
+    _emit_progress(on_progress, f"Fetching course {course_folder}...")
+    course_fetch = _fetch_with_redirect_guard(client, course_url)
+    if (
+        course_fetch.external_url is not None
+        or course_fetch.response is None
+        or not is_logged_in_html(course_fetch.response.text)
+    ):
+        raise SessionExpiredError("WBLE session expired while loading course page.")
+    course_fetch.response.raise_for_status()
+
+    resources = parse_course_page(course_fetch.response.text, course.course_id, base_url=f"https://{WBLE_HOST}")
+    intrinsic_cats = {res.module_id: classify_resource(res) for res in resources}
+
+    existing_titles: list[str] = [
+        entry.title
+        for entry in entries.values()
+        if entry.course_id == course.course_id and not entry.deleted and entry.title
+    ]
+    for res in resources:
+        if res.title and res.title not in existing_titles:
+            existing_titles.append(res.title)
+
+    for res in resources:
+        direct_key = ManifestEntry.make_key(res.module_id, "")
+        direct_entry = entries.get(direct_key)
+        if direct_entry is not None and direct_entry.deleted:
+            summary.skipped += 1
+            continue
+
+        _emit_progress(on_progress, f"Processing {res.title or res.module_id}...")
+        neighbor_cats = [
+            intrinsic_cats[other.module_id][0]
+            for other in resources
+            if other.module_id != res.module_id
+            and other.section_index == res.section_index
+            and intrinsic_cats[other.module_id][1] == "high"
+            and intrinsic_cats[other.module_id][0] != "Others"
+        ]
+        updated_sibling = is_updated_sibling(res.title, existing_titles)
+        if res.title and res.title not in existing_titles:
+            existing_titles.append(res.title)
+
+        cond_headers = _conditional_headers_for(direct_entry, resolved_root, res.url)
+        try:
+            fetch = _fetch_with_redirect_guard(client, res.url, headers=cond_headers)
+        except httpx.TooManyRedirects as exc:
+            summary.warnings.append(str(exc))
+            continue
+
+        if (
+            fetch.external_url is not None
+            or fetch.response is None
+            or fetch.response.status_code == 304
+            or not _is_html_response(fetch.response)
+        ):
+            _store_fetch_leaf(
+                client=client,
+                library_root=resolved_root,
+                course=course,
+                course_folder=course_folder,
+                resource=res,
+                target_url=res.url,
+                sub_path="",
+                neighbor_categories=neighbor_cats,
+                updated_sibling=updated_sibling,
+                entries=entries,
+                summary=summary,
+                prefetched=fetch,
+            )
+            continue
+
+        if not is_logged_in_html(fetch.response.text):
+            raise SessionExpiredError("WBLE session expired while fetching resource page.")
+
+        embedded_urls = _extract_embedded_urls(fetch.response.text, fetch.final_url)
+        if not embedded_urls:
+            _store_fetch_leaf(
+                client=client,
+                library_root=resolved_root,
+                course=course,
+                course_folder=course_folder,
+                resource=res,
+                target_url=res.url,
+                sub_path="",
+                neighbor_categories=neighbor_cats,
+                updated_sibling=updated_sibling,
+                entries=entries,
+                summary=summary,
+                prefetched=fetch,
+            )
+            continue
+
+        if len(embedded_urls) == 1:
+            _store_fetch_leaf(
+                client=client,
+                library_root=resolved_root,
+                course=course,
+                course_folder=course_folder,
+                resource=res,
+                target_url=embedded_urls[0],
+                sub_path="",
+                neighbor_categories=neighbor_cats,
+                updated_sibling=updated_sibling,
+                entries=entries,
+                summary=summary,
+            )
+            continue
+
+        folder_subdir = sanitize_filename(res.title.strip() or f"folder_{res.module_id}")
+        used_sub_paths: set[str] = set()
+        for idx, sub_url in enumerate(embedded_urls, start=1):
+            sub_path = _allocate_sub_path(sub_url, idx, used_sub_paths)
+            try:
+                _store_fetch_leaf(
+                    client=client,
+                    library_root=resolved_root,
+                    course=course,
+                    course_folder=course_folder,
+                    resource=res,
+                    target_url=sub_url,
+                    sub_path=sub_path,
+                    neighbor_categories=neighbor_cats,
+                    updated_sibling=updated_sibling,
+                    entries=entries,
+                    summary=summary,
+                    folder_subdir=folder_subdir,
+                )
+            except httpx.TooManyRedirects as exc:
+                summary.warnings.append(str(exc))
+
+    _emit_progress(on_progress, f"Finished {course_folder}")
+    return summary
