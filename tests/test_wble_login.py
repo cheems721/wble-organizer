@@ -18,6 +18,7 @@ from wble_organizer.wble_login import (
     cookies_from_webview,
     js_fetch_resource_bytes,
     open_wble_login_window,
+    open_child_wble_login_window,
 )
 
 
@@ -316,3 +317,78 @@ def test_open_wble_login_window_polls_extracts_and_closes(
     assert start_calls[0]["storage_path"] == str(profile_dir)
     assert captured == [({"MoodleSession": "live-sess"}, "Mozilla/5.0 WebView2Test")]
     assert fake_win.destroyed is True
+
+
+def test_open_child_wble_login_window_uses_existing_loop_and_handles_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeEvent:
+        def __init__(self, initially_set: bool = False) -> None:
+            self._ev = threading.Event()
+            if initially_set:
+                self._ev.set()
+            self._handlers: list = []
+
+        def set(self) -> None:
+            self._ev.set()
+            for handler in list(self._handlers):
+                handler()
+
+        def is_set(self) -> bool:
+            return self._ev.is_set()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            return self._ev.wait(timeout)
+
+        def __iadd__(self, handler):
+            self._handlers.append(handler)
+            return self
+
+    class FakeChildWindow:
+        def __init__(self, auto_auth: bool) -> None:
+            self.events = SimpleNamespace(loaded=FakeEvent(True), closed=FakeEvent(False))
+            self._auto_auth = auto_auth
+            self.destroyed = False
+
+        def get_current_url(self) -> str:
+            if not self._auto_auth:
+                self.events.closed.set()
+                return WBLE_LOGIN_URL
+            return WBLE_HOME_URL
+
+        def evaluate_js(self, script: str, callback=None):
+            if "navigator.userAgent" in script:
+                return "Mozilla/5.0 ChildEdge"
+            return self._auto_auth
+
+        def get_cookies(self) -> list[SimpleCookie]:
+            return [_make_cookie("MoodleSession", "child-sess", domain="ewble-sl.utar.edu.my")]
+
+        def destroy(self) -> None:
+            self.destroyed = True
+            self.events.closed.set()
+
+    def _forbidden_start(*_args, **_kwargs):
+        raise AssertionError("webview.start must not be called for child login window")
+
+    windows_queue = [FakeChildWindow(True), FakeChildWindow(False)]
+    fake_webview = SimpleNamespace(
+        create_window=lambda *_a, **_kw: windows_queue.pop(0),
+        start=_forbidden_start,
+    )
+    monkeypatch.setattr("wble_organizer.wble_login.webview", fake_webview)
+
+    captured: list[tuple[dict[str, str], str]] = []
+    ok = open_child_wble_login_window(
+        on_authenticated=lambda cookies, ua: captured.append((cookies, ua)),
+        poll_interval_seconds=0.01,
+    )
+    assert ok is True
+    assert captured == [({"MoodleSession": "child-sess"}, "Mozilla/5.0 ChildEdge")]
+
+    cancelled = open_child_wble_login_window(
+        on_authenticated=lambda cookies, ua: captured.append((cookies, ua)),
+        poll_interval_seconds=0.01,
+    )
+    assert cancelled is False
+    assert len(captured) == 1

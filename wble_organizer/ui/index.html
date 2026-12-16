@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WBLE Organizer</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">W</div>
+        <div>
+          <h1 class="brand-title">WBLE Organizer</h1>
+          <p class="brand-subtitle">UTAR Study Library</p>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-item active" data-view="courses">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Courses &amp; Extract</span>
+        </button>
+        <button type="button" class="nav-item" data-view="files">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Files &amp; Organize</span>
+        </button>
+        <button type="button" class="nav-item" data-view="sync">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Sync &amp; History</span>
+        </button>
+        <button type="button" class="nav-item" data-view="conflicts" id="nav-conflicts">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Conflicts</span>
+          <span class="badge badge-danger hidden" id="conflicts-badge">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="device-meta">
+          <span class="meta-label">Device</span>
+          <span class="device-pill" id="sidebar-device">Not set</span>
+        </div>
+        <div class="device-meta">
+          <span class="meta-label">Library</span>
+          <span class="meta-path" id="sidebar-library-path" title="">Unconfigured</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm btn-full" id="btn-toggle-settings">
+          Library Settings
+        </button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div>
+          <h2 class="view-title" id="view-title">Courses &amp; Extract</h2>
+          <p class="view-subtitle" id="view-subtitle">Select enrolled WBLE courses and download new materials into sorted folders.</p>
+        </div>
+        <div class="topbar-actions" id="topbar-status-pills">
+          <span class="pill pill-muted" id="pill-wble-session">WBLE: Sign in on sync</span>
+          <span class="pill pill-muted" id="pill-sync-ahead">Synced</span>
+        </div>
+      </header>
+
+      <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+      <!-- View 1: Courses & Extract -->
+      <section class="view active" id="view-courses">
+        <div class="card onboarding-card hidden" id="onboarding-panel">
+          <div class="card-header">
+            <div>
+              <h3>Setup Study Library</h3>
+              <p class="muted-text">Choose your local folder, give this PC a device name, and optionally connect a private Git remote.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-close-settings">Close</button>
+          </div>
+          <div class="form-grid">
+            <div class="field field-wide">
+              <label for="input-library-root">Local Study Library Folder</label>
+              <div class="input-row">
+                <input type="text" id="input-library-root" placeholder="C:\Users\You\Documents\UTAR Library">
+                <button type="button" class="btn btn-secondary" id="btn-browse-folder">Browse...</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="input-device-name">This Device Name</label>
+              <input type="text" id="input-device-name" placeholder="Laptop">
+            </div>
+            <div class="field">
+              <label for="input-branch">Git Branch</label>
+              <input type="text" id="input-branch" value="main" placeholder="main">
+            </div>
+            <div class="field field-wide">
+              <label for="input-remote-url">Private Git Remote URL (optional for local-only mode)</label>
+              <input type="text" id="input-remote-url" placeholder="https://github.com/username/utar-notes.git">
+            </div>
+          </div>
+          <div class="card-actions">
+            <button type="button" class="btn btn-primary" id="btn-save-config">Save &amp; Initialize Library</button>
+          </div>
+        </div>
+
+        <div class="card action-banner" id="courses-action-bar">
+          <div class="action-stats">
+            <div class="stat-item">
+              <span class="stat-label">Last WBLE Sync</span>
+              <strong id="last-wble-sync">Never</strong>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">Enabled Courses</span>
+              <strong id="enabled-courses-count">0 / 0</strong>
+            </div>
+          </div>
+          <div class="action-buttons">
+            <button type="button" class="btn btn-primary btn-lg" id="btn-sync-wble">Sync from WBLE</button>
+          </div>
+        </div>
+
+        <div class="card hidden" id="extract-progress-card">
+          <div class="card-header">
+            <h3>Extraction Progress</h3>
+            <span class="badge badge-info" id="extract-progress-state">Running</span>
+          </div>
+          <ul class="log-list" id="extract-progress-log"></ul>
+        </div>
+
+        <div class="card hidden" id="extract-summary-card">
+          <div class="card-header">
+            <h3>Latest WBLE Extraction Summary</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-files">View Files</button>
+          </div>
+          <div class="summary-grid" id="extract-summary-stats"></div>
+          <div id="extract-summary-files-wrap" class="hidden">
+            <h4 class="section-mini-title">New &amp; Updated Files</h4>
+            <ul class="compact-file-list" id="extract-summary-files"></ul>
+          </div>
+          <div id="extract-summary-warnings-wrap" class="hidden">
+            <h4 class="section-mini-title">Warnings</h4>
+            <ul class="warning-list" id="extract-summary-warnings"></ul>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Enrolled Courses</h3>
+              <p class="muted-text">Non-academic UTAR courses start unchecked. Rename any local course folder cleanly at any time.</p>
+            </div>
+          </div>
+          <div id="courses-empty" class="empty-state">
+            Click <strong>Sync from WBLE</strong> after saving your library folder to discover your enrolled courses.
+          </div>
+          <div class="course-list" id="courses-list"></div>
+        </div>
+      </section>
+
+      <!-- View 2: Files & Organize -->
+      <section class="view" id="view-files">
+        <div class="card filter-bar">
+          <div class="filter-controls">
+            <select id="filter-course" aria-label="Filter by course">
+              <option value="">All Courses</option>
+            </select>
+            <select id="filter-category" aria-label="Filter by category">
+              <option value="">All Categories</option>
+            </select>
+            <input type="search" id="filter-search" placeholder="Search files or subfolders...">
+          </div>
+          <div class="filter-row-bottom">
+            <div class="chip-group" role="group" aria-label="Quick status filters">
+              <button type="button" class="chip active" data-chip="all">All</button>
+              <button type="button" class="chip" data-chip="attention">Needs Attention</button>
+              <button type="button" class="chip" data-chip="wble">WBLE</button>
+              <button type="button" class="chip" data-chip="personal">Personal</button>
+            </div>
+            <div class="filter-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-open-library-folder">Open Library Folder</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-files">Refresh</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-wrap">
+            <table class="files-table">
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Course &amp; Category</th>
+                  <th>Status</th>
+                  <th>Size</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="files-tbody"></tbody>
+            </table>
+          </div>
+          <div id="files-empty" class="empty-state hidden">No files match the current filter.</div>
+        </div>
+
+        <details class="card drawer-card" id="ignored-drawer">
+          <summary class="drawer-summary">
+            <span>Ignored WBLE Items</span>
+            <span class="badge badge-muted" id="ignored-count">0</span>
+          </summary>
+          <p class="muted-text drawer-hint">Deleted WBLE items stay ignored on future syncs. Restore an item to re-download it on the next WBLE sync.</p>
+          <div id="ignored-list" class="ignored-list"></div>
+          <div id="ignored-empty" class="empty-state">No ignored WBLE items.</div>
+        </details>
+      </section>
+
+      <!-- View 3: Sync & History -->
+      <section class="view" id="view-sync">
+        <div class="card action-banner">
+          <div class="action-stats">
+            <div class="stat-item">
+              <span class="stat-label">This Device</span>
+              <strong id="sync-device-badge">Not set</strong>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">Local Changes</span>
+              <strong id="sync-local-changes">0</strong>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">Ahead / Behind</span>
+              <strong id="sync-ahead-behind">0 / 0</strong>
+            </div>
+          </div>
+          <div class="action-buttons">
+            <button type="button" class="btn btn-primary btn-lg" id="btn-sync-now">Sync Now</button>
+          </div>
+        </div>
+
+        <div class="alert alert-danger hidden" id="locked-file-banner">
+          <div>
+            <strong>File Open or Locked in Edge</strong>
+            <p id="locked-file-message"></p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-retry-sync">Retry Sync</button>
+        </div>
+
+        <div class="alert alert-warning hidden" id="oversized-banner">
+          <div>
+            <strong>Files Exceeding 95 MB Skipped</strong>
+            <ul class="warning-list" id="oversized-warnings-list"></ul>
+          </div>
+        </div>
+
+        <div class="alert alert-info hidden" id="sync-result-banner">
+          <p id="sync-result-message"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Version History</h3>
+              <p class="muted-text">Browse previous sync snapshots, preview older PDFs in Edge, or restore a specific file version.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-history">Refresh History</button>
+          </div>
+          <div id="history-empty" class="empty-state">No Git snapshots yet. Click <strong>Sync Now</strong> to create your first snapshot.</div>
+          <div id="history-list" class="history-list"></div>
+        </div>
+      </section>
+
+      <!-- View 4: Conflicts -->
+      <section class="view" id="view-conflicts">
+        <div class="alert alert-success hidden" id="complete-merge-bar">
+          <div>
+            <strong>All Conflicts Resolved</strong>
+            <p>Click Complete Merge &amp; Push to commit your resolutions and sync with the remote.</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-complete-merge">Complete Merge &amp; Push</button>
+        </div>
+
+        <div id="conflicts-empty" class="card empty-state">
+          All caught up — no active sync conflicts.
+        </div>
+        <div id="conflicts-list" class="conflicts-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Move File Modal -->
+  <div class="modal-backdrop hidden" id="move-modal" role="dialog" aria-modal="true" aria-labelledby="move-modal-title">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3 id="move-modal-title">Move File</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-move-cancel">Cancel</button>
+      </div>
+      <p class="muted-text mono-path" id="move-modal-file"></p>
+      <div class="form-grid">
+        <div class="field field-wide">
+          <label for="move-category-select">Destination Category</label>
+          <select id="move-category-select"></select>
+        </div>
+        <div class="field field-wide">
+          <label for="move-subfolder-input">Optional Subfolder (e.g. Drafts/Week 3)</label>
+          <input type="text" id="move-subfolder-input" placeholder="Leave blank for category root">
+        </div>
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn btn-primary" id="btn-move-confirm">Move File</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Action Modal -->
+  <div class="modal-backdrop hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3 id="confirm-modal-title">Confirm Action</h3>
+      </div>
+      <p id="confirm-modal-message" class="muted-text"></p>
+      <div class="card-actions">
+        <button type="button" class="btn btn-secondary" id="btn-confirm-cancel">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-ok">Confirm</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

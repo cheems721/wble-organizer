@@ -1,0 +1,1017 @@
+"""pywebview js_api bridge and configuration manager for WBLE Organizer."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import threading
+from typing import Any, Callable
+
+import httpx
+import webview
+
+from wble_organizer.classifier import MAX_COURSE_FOLDER_LEN, clean_course_folder_name, is_academic_course
+from wble_organizer.git_sync import (
+    complete_merge_and_push,
+    extract_version_to_temp,
+    get_active_conflicts,
+    get_history as git_get_history,
+    init_library_repo,
+    preview_conflict_pdf,
+    resolve_sync_conflict,
+    restore_file_version,
+    sync_library,
+)
+from wble_organizer.manifest import (
+    list_library_files,
+    load_courses,
+    load_manifest,
+    move_library_file,
+    reconcile_workspace,
+    restore_deleted_entry,
+    save_courses,
+    save_manifest,
+)
+from wble_organizer.models import CATEGORIES, Course, FileLockedError, ManifestEntry, SessionExpiredError
+from wble_organizer.paths import atomic_write_bytes, ensure_within_root, sanitize_filename
+from wble_organizer.wble_extractor import WBLE_HOST, extract_course
+from wble_organizer.wble_login import (
+    WBLE_HOME_URL,
+    build_authenticated_client,
+    check_session_alive,
+    open_child_wble_login_window,
+    open_wble_login_window,
+)
+from wble_organizer.wble_parser import is_logged_in_html, parse_enrolled_courses
+
+LOCAL_CONFIG_REL_PATH = ".wble-organizer/local/config.json"
+LOCAL_SYNC_STATE_REL_PATH = ".wble-organizer/local/sync_state.json"
+
+_EDGE_CANDIDATE_PATHS: tuple[str, ...] = (
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+
+
+def default_app_data_dir() -> Path:
+    """Return the per-user Windows AppData directory for WBLE Organizer settings."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+    return base / "WBLEOrganizer"
+
+
+def default_settings_path() -> Path:
+    """Return the default path to `%LOCALAPPDATA%/WBLEOrganizer/settings.json`."""
+    return default_app_data_dir() / "settings.json"
+
+
+def default_webview_profile_dir() -> Path:
+    """Return the persistent Edge WebView2 profile directory outside the study library."""
+    return default_app_data_dir() / "webview_profile"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _default_device_name() -> str:
+    return (os.environ.get("COMPUTERNAME") or socket.gethostname() or "Windows PC").strip() or "Windows PC"
+
+
+def _normalize_rel_posix(rel_path: str) -> str:
+    return rel_path.replace("\\", "/").strip("/")
+
+
+def _run_git_readonly(library_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GCM_INTERACTIVE", "never")
+    return subprocess.run(
+        ["git", "-c", "core.quotepath=false", *args],
+        cwd=library_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        shell=False,
+        env=env,
+    )
+
+
+def _find_edge_executable() -> str | None:
+    which_edge = shutil.which("msedge")
+    if which_edge:
+        return which_edge
+    for candidate in _EDGE_CANDIDATE_PATHS:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _default_subprocess_opener(cmd: list[str]) -> None:
+    if cmd and cmd[0] == "msedge":
+        edge_exe = _find_edge_executable()
+        if edge_exe:
+            subprocess.Popen([edge_exe, *cmd[1:]], shell=False)
+            return
+        if len(cmd) >= 2 and hasattr(os, "startfile"):
+            os.startfile(cmd[1])  # type: ignore[attr-defined]
+            return
+    subprocess.Popen(cmd, shell=False)
+
+
+@dataclass
+class LocalConfig:
+    library_root: str
+    device_name: str
+    remote_url: str
+    branch: str = "main"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LocalConfig:
+        return cls(
+            library_root=str(data["library_root"]),
+            device_name=str(data["device_name"]),
+            remote_url=str(data.get("remote_url") or ""),
+            branch=str(data.get("branch") or "main"),
+        )
+
+
+class OrganizerApi:
+    """Thread-safe js_api bridge exposed to the pywebview desktop UI."""
+
+    def __init__(
+        self,
+        settings_path: Path | None = None,
+        client_factory: Callable[[dict[str, str], str], httpx.Client] | None = None,
+        login_provider: Callable[[Callable[[dict[str, str], str], None]], bool] | None = None,
+        opener: Callable[[list[str]], Any] | None = None,
+        wble_client: httpx.Client | None = None,
+        webview_profile_dir: Path | None = None,
+    ) -> None:
+        self._settings_path = Path(settings_path) if settings_path is not None else default_settings_path()
+        self._webview_profile_dir = (
+            Path(webview_profile_dir)
+            if webview_profile_dir is not None
+            else (self._settings_path.parent / "webview_profile")
+        )
+        self._client_factory = client_factory or build_authenticated_client
+        self._login_provider = login_provider
+        self._opener = opener or _default_subprocess_opener
+        self._client: httpx.Client | None = wble_client
+        self._owns_client = False
+        self._window: Any = None
+        self._progress_lock = threading.Lock()
+        self._extract_running = False
+        self._extract_progress: list[str] = []
+
+    def _attach_window(self, window: Any) -> None:
+        self._window = window
+
+    def _append_progress(self, message: str) -> None:
+        with self._progress_lock:
+            self._extract_progress.append(message)
+            if len(self._extract_progress) > 200:
+                self._extract_progress = self._extract_progress[-200:]
+
+    def _load_local_config(self) -> tuple[Path, LocalConfig] | None:
+        if not self._settings_path.is_file():
+            return None
+        try:
+            settings_data = json.loads(self._settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        raw_root = str(settings_data.get("library_root") or "").strip()
+        if not raw_root:
+            return None
+        root = Path(raw_root).resolve()
+        config_path = root / LOCAL_CONFIG_REL_PATH
+        if not config_path.is_file():
+            return None
+        try:
+            cfg = LocalConfig.from_dict(json.loads(config_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            return None
+        return root, cfg
+
+    def _require_config(self) -> tuple[Path, LocalConfig]:
+        loaded = self._load_local_config()
+        if loaded is None:
+            raise RuntimeError("Study library is not configured yet.")
+        return loaded
+
+    def _read_sync_state(self, root: Path) -> dict[str, Any]:
+        state_path = root / LOCAL_SYNC_STATE_REL_PATH
+        if not state_path.is_file():
+            return {"last_wble_sync_at": None, "pending_restores": []}
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return {"last_wble_sync_at": None, "pending_restores": []}
+            return {
+                "last_wble_sync_at": str(data["last_wble_sync_at"]) if data.get("last_wble_sync_at") else None,
+                "pending_restores": [str(k) for k in data.get("pending_restores", []) if k],
+            }
+        except (OSError, json.JSONDecodeError):
+            return {"last_wble_sync_at": None, "pending_restores": []}
+
+    def _write_sync_state(
+        self,
+        root: Path,
+        *,
+        last_wble_sync_at: str | None = None,
+        pending_restores: list[str] | None = None,
+    ) -> None:
+        current = self._read_sync_state(root)
+        if last_wble_sync_at is not None:
+            current["last_wble_sync_at"] = last_wble_sync_at
+        if pending_restores is not None:
+            current["pending_restores"] = list(dict.fromkeys(pending_restores))
+        state_path = root / LOCAL_SYNC_STATE_REL_PATH
+        encoded = (json.dumps(current, indent=2) + "\n").encode("utf-8")
+        atomic_write_bytes(state_path, encoded)
+
+    def _read_last_wble_sync_at(self, root: Path) -> str | None:
+        return self._read_sync_state(root)["last_wble_sync_at"]
+
+    def _write_last_wble_sync_at(self, root: Path, timestamp: str) -> None:
+        self._write_sync_state(root, last_wble_sync_at=timestamp)
+
+    def _reconcile_preserving_restores(
+        self,
+        root: Path,
+        entries: dict[str, ManifestEntry],
+    ) -> tuple[dict[str, ManifestEntry], list[str], list[str], bool]:
+        state = self._read_sync_state(root)
+        pending = list(state["pending_restores"])
+        pending_set = set(pending)
+
+        updated, moved_keys, deleted_keys = reconcile_workspace(root, entries)
+        if pending_set:
+            remaining_pending: list[str] = []
+            filtered_deleted: list[str] = []
+            for key in deleted_keys:
+                if key in pending_set and key in entries:
+                    updated[key] = ManifestEntry(
+                        **{
+                            **updated[key].to_dict(),
+                            "deleted": False,
+                            "deleted_at": None,
+                            "updated_at": entries[key].updated_at,
+                        }
+                    )
+                else:
+                    filtered_deleted.append(key)
+            deleted_keys = filtered_deleted
+
+            for key in pending:
+                entry = updated.get(key)
+                if entry is not None and not entry.deleted:
+                    local_path = ensure_within_root(root, Path(entry.relative_path))
+                    if not local_path.exists():
+                        remaining_pending.append(key)
+            if remaining_pending != pending:
+                self._write_sync_state(root, pending_restores=remaining_pending)
+
+        changed = updated != entries or bool(moved_keys) or bool(deleted_keys)
+        return updated, moved_keys, deleted_keys, changed
+
+    def _validate_study_file_path(self, root: Path, relative_path: str) -> Path:
+        raw = str(relative_path or "").strip()
+        if not raw or raw == ".":
+            raise ValueError(f"Invalid relative file path: {relative_path!r}")
+        target = ensure_within_root(root, Path(raw))
+        if target == root:
+            raise ValueError("Cannot operate on repository root.")
+        rel_parts = target.relative_to(root).parts
+        if any(part in {".git", ".wble-organizer"} for part in rel_parts) or rel_parts == (".gitignore",):
+            raise ValueError(f"Cannot modify internal repository path: {relative_path!r}")
+        return target
+
+    def _open_abs_in_edge(self, abs_path: Path) -> None:
+        self._opener(["msedge", str(abs_path)])
+
+    def _open_abs_in_explorer(self, abs_path: Path) -> None:
+        if abs_path.is_file():
+            self._opener(["explorer", f"/select,{abs_path}"])
+        else:
+            self._opener(["explorer", str(abs_path)])
+
+    def _compute_sync_status(self, root: Path, cfg: LocalConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        git_dir = root / ".git"
+        if not git_dir.exists():
+            return (
+                {
+                    "has_remote": bool(cfg.remote_url),
+                    "has_commits": False,
+                    "local_changes": 0,
+                    "ahead": 0,
+                    "behind": 0,
+                    "conflicts_count": 0,
+                    "merge_in_progress": False,
+                    "last_wble_sync_at": self._read_last_wble_sync_at(root),
+                    "session_active": self._client is not None,
+                },
+                [],
+            )
+
+        has_remote = _run_git_readonly(root, ["remote", "get-url", "origin"]).returncode == 0
+        has_commits = _run_git_readonly(root, ["rev-parse", "--verify", "HEAD"]).returncode == 0
+
+        status_proc = _run_git_readonly(root, ["status", "--porcelain", "-z", "-uall"])
+        local_changes = 0
+        if status_proc.returncode == 0 and status_proc.stdout:
+            tokens = status_proc.stdout.split("\0")
+            idx = 0
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if not tok:
+                    idx += 1
+                    continue
+                xy = tok[:2]
+                rel = tok[3:].replace("\\", "/")
+                if rel != ".wble-organizer/local" and not rel.startswith(".wble-organizer/local/"):
+                    local_changes += 1
+                idx += 2 if (xy[0] in ("R", "C") or xy[1] in ("R", "C")) else 1
+
+        ahead = 0
+        behind = 0
+        if has_commits:
+            remote_ref = f"refs/remotes/origin/{cfg.branch}"
+            if _run_git_readonly(root, ["rev-parse", "--verify", remote_ref]).returncode == 0:
+                lr = _run_git_readonly(root, ["rev-list", "--left-right", "--count", f"HEAD...{remote_ref}"])
+                if lr.returncode == 0:
+                    parts = lr.stdout.strip().split()
+                    if len(parts) == 2:
+                        ahead = int(parts[0])
+                        behind = int(parts[1])
+            else:
+                cnt = _run_git_readonly(root, ["rev-list", "--count", "HEAD"])
+                if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
+                    ahead = int(cnt.stdout.strip())
+
+        conflicts = get_active_conflicts(root)
+        merge_in_progress = (root / ".git" / "MERGE_HEAD").exists()
+        return (
+            {
+                "has_remote": has_remote,
+                "has_commits": has_commits,
+                "local_changes": local_changes,
+                "ahead": ahead,
+                "behind": behind,
+                "conflicts_count": len(conflicts),
+                "merge_in_progress": merge_in_progress,
+                "last_wble_sync_at": self._read_last_wble_sync_at(root),
+                "session_active": self._client is not None,
+            },
+            [c.to_dict() for c in conflicts],
+        )
+
+    def _run_interactive_login(self) -> tuple[dict[str, str], str] | None:
+        auth_holder: dict[str, Any] = {}
+
+        def _on_auth(cookies: dict[str, str], user_agent: str) -> None:
+            auth_holder["cookies"] = cookies
+            auth_holder["user_agent"] = user_agent
+
+        if self._login_provider is not None:
+            ok = bool(self._login_provider(_on_auth))
+        elif self._window is not None:
+            ok = open_child_wble_login_window(
+                on_authenticated=_on_auth,
+                profile_dir=self._webview_profile_dir,
+            )
+        else:
+            open_wble_login_window(
+                profile_dir=self._webview_profile_dir,
+                on_authenticated=_on_auth,
+            )
+            ok = "cookies" in auth_holder
+
+        if not ok or "cookies" not in auth_holder:
+            return None
+        return dict(auth_holder["cookies"]), str(auth_holder.get("user_agent") or "")
+
+    def _ensure_wble_client(self) -> httpx.Client | None:
+        if self._client is not None:
+            if check_session_alive(self._client):
+                return self._client
+            if self._owns_client:
+                self._client.close()
+            self._client = None
+            self._owns_client = False
+
+        auth = self._run_interactive_login()
+        if auth is None:
+            return None
+        cookies, user_agent = auth
+        self._client = self._client_factory(cookies, user_agent)
+        self._owns_client = True
+        return self._client
+
+    def _allocate_course_folder(self, raw_title: str, course_id: str, used_lower: set[str]) -> str:
+        base = clean_course_folder_name(raw_title) or f"Course {course_id}"
+        if base.lower() not in used_lower:
+            used_lower.add(base.lower())
+            return base
+        candidate = sanitize_filename(f"{base} ({course_id})", max_len=MAX_COURSE_FOLDER_LEN)
+        used_lower.add(candidate.lower())
+        return candidate
+
+    def get_state(self) -> dict[str, Any]:
+        """Return current configuration, courses, sync status, and active conflicts."""
+        loaded = self._load_local_config()
+        if loaded is None:
+            return {
+                "configured": False,
+                "config": None,
+                "default_device_name": _default_device_name(),
+                "courses": [],
+                "sync_status": {
+                    "has_remote": False,
+                    "has_commits": False,
+                    "local_changes": 0,
+                    "ahead": 0,
+                    "behind": 0,
+                    "conflicts_count": 0,
+                    "merge_in_progress": False,
+                    "last_wble_sync_at": None,
+                    "session_active": self._client is not None,
+                },
+                "active_conflicts_count": 0,
+                "conflicts": [],
+                "categories": list(CATEGORIES),
+            }
+
+        root, cfg = loaded
+        courses = load_courses(root)
+        sync_status, conflicts = self._compute_sync_status(root, cfg)
+        return {
+            "configured": True,
+            "config": cfg.to_dict(),
+            "default_device_name": _default_device_name(),
+            "courses": [c.to_dict() for c in courses],
+            "sync_status": sync_status,
+            "active_conflicts_count": len(conflicts),
+            "conflicts": conflicts,
+            "categories": list(CATEGORIES),
+        }
+
+    def pick_library_folder(self) -> dict[str, Any]:
+        """Open a native Windows folder picker dialog when running inside pywebview."""
+        if self._window is None:
+            return {"selected": False, "path": ""}
+        result = self._window.create_file_dialog(webview.FileDialog.FOLDER)
+        if not result:
+            return {"selected": False, "path": ""}
+        return {"selected": True, "path": str(result[0])}
+
+    def get_extract_progress(self) -> dict[str, Any]:
+        """Return live WBLE extraction progress messages for UI polling."""
+        with self._progress_lock:
+            return {
+                "running": self._extract_running,
+                "messages": list(self._extract_progress),
+            }
+
+    def configure_library(
+        self,
+        library_root: str,
+        device_name: str,
+        remote_url: str,
+        branch: str = "main",
+    ) -> dict[str, Any]:
+        """Validate and persist local library configuration and initialize its Git repository."""
+        raw_root = str(library_root or "").strip()
+        if not raw_root:
+            raise ValueError("Library folder path is required.")
+        root = Path(raw_root).expanduser().resolve()
+
+        clean_device = str(device_name or "").strip()
+        if not clean_device:
+            raise ValueError("Device name is required.")
+
+        clean_remote = str(remote_url or "").strip()
+        clean_branch = str(branch or "main").strip() or "main"
+
+        init_library_repo(root, remote_url=clean_remote or None, branch=clean_branch)
+
+        cfg = LocalConfig(
+            library_root=str(root),
+            device_name=clean_device,
+            remote_url=clean_remote,
+            branch=clean_branch,
+        )
+        config_encoded = (json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        atomic_write_bytes(root / LOCAL_CONFIG_REL_PATH, config_encoded)
+
+        settings_encoded = (json.dumps({"library_root": str(root)}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        atomic_write_bytes(self._settings_path, settings_encoded)
+        return self.get_state()
+
+    def set_course_enabled(self, course_id: str, enabled: bool) -> list[dict[str, Any]]:
+        """Enable or disable a WBLE course for incremental extraction."""
+        root, _ = self._require_config()
+        courses = load_courses(root)
+        target_id = str(course_id)
+        found = False
+        for course in courses:
+            if course.course_id == target_id:
+                course.enabled = bool(enabled)
+                found = True
+                break
+        if not found:
+            raise ValueError(f"Unknown course ID: {course_id!r}")
+        save_courses(root, courses)
+        return [c.to_dict() for c in courses]
+
+    def rename_course_folder(self, course_id: str, folder_name: str) -> list[dict[str, Any]]:
+        """Rename a course's local folder cleanly and update manifest entries if files exist."""
+        root, _ = self._require_config()
+        raw_name = str(folder_name or "").strip()
+        if not raw_name:
+            raise ValueError("Course folder name cannot be empty.")
+
+        clean_name = sanitize_filename(raw_name, max_len=MAX_COURSE_FOLDER_LEN)
+        if clean_name in {".git", ".wble-organizer"}:
+            raise ValueError(f"Reserved folder name: {clean_name!r}")
+
+        courses = load_courses(root)
+        target_id = str(course_id)
+        target_course: Course | None = None
+        for course in courses:
+            if course.course_id == target_id:
+                target_course = course
+                break
+        if target_course is None:
+            raise ValueError(f"Unknown course ID: {course_id!r}")
+
+        for other in courses:
+            if other.course_id != target_id and other.folder_name.lower() == clean_name.lower():
+                raise ValueError(f"Another course already uses folder '{clean_name}'.")
+
+        old_name = target_course.folder_name
+        if old_name != clean_name:
+            old_dir = ensure_within_root(root, Path(old_name))
+            new_dir = ensure_within_root(root, Path(clean_name))
+            if old_dir.exists():
+                if new_dir.exists():
+                    raise FileExistsError(f"Destination folder already exists: {clean_name}")
+                try:
+                    old_dir.rename(new_dir)
+                except PermissionError as exc:
+                    raise FileLockedError(old_dir) from exc
+
+            entries = load_manifest(root)
+            old_prefix = f"{old_name}/"
+            ts = _utc_now_iso()
+            manifest_changed = False
+            for entry in entries.values():
+                norm_rel = _normalize_rel_posix(entry.relative_path)
+                if entry.course_id == target_id or norm_rel.startswith(old_prefix):
+                    if norm_rel.startswith(old_prefix):
+                        suffix = norm_rel[len(old_prefix) :]
+                        entry.relative_path = f"{clean_name}/{suffix}"
+                        entry.updated_at = ts
+                        manifest_changed = True
+            if manifest_changed:
+                save_manifest(root, entries)
+
+            target_course.folder_name = clean_name
+            save_courses(root, courses)
+
+        return [c.to_dict() for c in courses]
+
+    def start_wble_sync(self) -> dict[str, Any]:
+        """Authenticate with WBLE if needed, refresh course list, and extract enabled courses."""
+        root, _ = self._require_config()
+        with self._progress_lock:
+            if self._extract_running:
+                raise RuntimeError("A WBLE extraction is already running.")
+            self._extract_running = True
+            self._extract_progress = ["Checking WBLE session..."]
+
+        try:
+            client = self._ensure_wble_client()
+            if client is None:
+                self._append_progress("WBLE login cancelled.")
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "message": "WBLE login was cancelled before authentication completed.",
+                }
+
+            self._append_progress("Discovering enrolled WBLE courses...")
+            home_resp = client.get(WBLE_HOME_URL, follow_redirects=True)
+            if "/login/index.php" in home_resp.url.path.lower() or not is_logged_in_html(home_resp.text):
+                if self._owns_client:
+                    client.close()
+                self._client = None
+                self._owns_client = False
+                raise SessionExpiredError("WBLE session expired before loading course list.")
+
+            discovered = parse_enrolled_courses(home_resp.text, base_url=f"https://{WBLE_HOST}")
+            existing_courses = load_courses(root)
+            existing_by_id = {c.course_id: c for c in existing_courses}
+
+            used_folders: set[str] = {c.folder_name.lower() for c in existing_courses if c.folder_name}
+            merged_courses: list[Course] = []
+            discovered_ids: set[str] = set()
+            for cid, raw_title in discovered:
+                discovered_ids.add(cid)
+                prior = existing_by_id.get(cid)
+                if prior is not None:
+                    merged_courses.append(
+                        Course(
+                            course_id=cid,
+                            raw_title=raw_title,
+                            folder_name=prior.folder_name,
+                            enabled=prior.enabled,
+                        )
+                    )
+                else:
+                    folder = self._allocate_course_folder(raw_title, cid, used_folders)
+                    merged_courses.append(
+                        Course(
+                            course_id=cid,
+                            raw_title=raw_title,
+                            folder_name=folder,
+                            enabled=is_academic_course(raw_title),
+                        )
+                    )
+
+            for prior in existing_courses:
+                if prior.course_id not in discovered_ids:
+                    merged_courses.append(prior)
+
+            save_courses(root, merged_courses)
+
+            self._append_progress("Reconciling local workspace...")
+            entries = load_manifest(root)
+            entries, moved_keys, deleted_keys, changed = self._reconcile_preserving_restores(root, entries)
+            if changed:
+                save_manifest(root, entries)
+
+            summaries = []
+            try:
+                for course in merged_courses:
+                    if not course.enabled or course.course_id not in discovered_ids:
+                        continue
+                    summary = extract_course(
+                        client,
+                        course,
+                        root,
+                        entries,
+                        on_progress=self._append_progress,
+                    )
+                    summaries.append(summary)
+            except SessionExpiredError:
+                if self._owns_client and self._client is not None:
+                    self._client.close()
+                self._client = None
+                self._owns_client = False
+                raise
+            finally:
+                save_manifest(root, entries)
+
+            sync_ts = _utc_now_iso()
+            state = self._read_sync_state(root)
+            remaining_pending = [
+                key
+                for key in state["pending_restores"]
+                if key in entries
+                and not entries[key].deleted
+                and not ensure_within_root(root, Path(entries[key].relative_path)).exists()
+            ]
+            self._write_sync_state(root, last_wble_sync_at=sync_ts, pending_restores=remaining_pending)
+            self._append_progress("WBLE extraction complete.")
+
+            all_new_files = [p for s in summaries for p in s.new_files]
+            all_warnings = [w for s in summaries for w in s.warnings]
+            return {
+                "ok": True,
+                "cancelled": False,
+                "courses": [c.to_dict() for c in merged_courses],
+                "summaries": [s.to_dict() for s in summaries],
+                "downloaded": sum(s.downloaded for s in summaries),
+                "skipped": sum(s.skipped for s in summaries),
+                "updated_replaced": sum(s.updated_replaced for s in summaries),
+                "updated_conflicts": sum(s.updated_conflicts for s in summaries),
+                "new_files": all_new_files,
+                "warnings": all_warnings,
+                "reconciled_moves": len(moved_keys),
+                "reconciled_deletes": len(deleted_keys),
+                "last_wble_sync_at": sync_ts,
+                "progress": self.get_extract_progress()["messages"],
+            }
+        finally:
+            with self._progress_lock:
+                self._extract_running = False
+
+    def list_files(
+        self,
+        course_folder: str | None = None,
+        category: str | None = None,
+    ) -> dict[str, Any]:
+        """List active study files on disk plus deleted/ignored WBLE manifest items."""
+        root, _ = self._require_config()
+        entries = load_manifest(root)
+        if not (root / ".git" / "MERGE_HEAD").exists():
+            updated, _, _, changed = self._reconcile_preserving_restores(root, entries)
+            if changed:
+                entries = updated
+                save_manifest(root, entries)
+
+        courses = load_courses(root)
+        course_id_to_folder = {c.course_id: c.folder_name for c in courses}
+
+        all_files = list_library_files(root, entries)
+        course_folders = sorted({f.course_folder for f in all_files if f.course_folder} | {c.folder_name for c in courses if c.folder_name})
+        extra_categories = sorted({f.category for f in all_files if f.category and f.category not in CATEGORIES})
+        categories = [*CATEGORIES, *extra_categories]
+
+        cf_filter = str(course_folder or "").strip()
+        cat_filter = str(category or "").strip()
+
+        filtered = [
+            f
+            for f in all_files
+            if (not cf_filter or f.course_folder == cf_filter)
+            and (not cat_filter or f.category == cat_filter)
+        ]
+        filtered.sort(
+            key=lambda f: (
+                0 if (f.confidence == "low" or f.updated_badge) else 1,
+                f.course_folder.lower(),
+                f.category.lower(),
+                f.relative_path.lower(),
+            )
+        )
+
+        ignored_items: list[dict[str, Any]] = []
+        for entry in entries.values():
+            if not entry.deleted:
+                continue
+            rel_norm = _normalize_rel_posix(entry.relative_path)
+            entry_folder = course_id_to_folder.get(entry.course_id) or (
+                rel_norm.split("/", 1)[0] if "/" in rel_norm else ""
+            )
+            if cf_filter and entry_folder != cf_filter:
+                continue
+            ignored_items.append(
+                {
+                    "manifest_key": entry.key,
+                    "module_id": entry.module_id,
+                    "sub_path": entry.sub_path,
+                    "course_id": entry.course_id,
+                    "course_folder": entry_folder,
+                    "title": entry.title,
+                    "category": entry.category,
+                    "relative_path": rel_norm,
+                    "deleted_at": entry.deleted_at,
+                    "source_url": entry.source_url,
+                }
+            )
+        ignored_items.sort(key=lambda item: (item["deleted_at"] or "", item["title"]), reverse=True)
+
+        return {
+            "files": [f.to_dict() for f in filtered],
+            "ignored_items": ignored_items,
+            "course_folders": course_folders,
+            "categories": categories,
+        }
+
+    def move_file(
+        self,
+        relative_path: str,
+        new_category: str,
+        subfolder: str = "",
+    ) -> dict[str, Any]:
+        """Move a study file into another category/subfolder and mark sticky user_moved if tracked."""
+        root, _ = self._require_config()
+        self._validate_study_file_path(root, relative_path)
+        entries = load_manifest(root)
+        new_rel = move_library_file(root, relative_path, new_category, entries, subfolder=subfolder)
+        return {
+            "ok": True,
+            "old_path": _normalize_rel_posix(relative_path),
+            "new_path": new_rel,
+        }
+
+    def delete_file(self, relative_path: str) -> dict[str, Any]:
+        """Delete a file from disk and mark a sticky deleted tombstone if WBLE-tracked."""
+        root, _ = self._require_config()
+        target = self._validate_study_file_path(root, relative_path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"File not found: {relative_path}")
+
+        rel_posix = target.relative_to(root).as_posix()
+        try:
+            target.unlink()
+        except PermissionError as exc:
+            raise FileLockedError(target) from exc
+
+        entries = load_manifest(root)
+        ts = _utc_now_iso()
+        matched_key: str | None = None
+        for key, entry in entries.items():
+            if not entry.deleted and _normalize_rel_posix(entry.relative_path) == rel_posix:
+                entry.deleted = True
+                entry.deleted_at = ts
+                entry.updated_at = ts
+                entry.updated_badge = False
+                matched_key = key
+        if matched_key is not None:
+            save_manifest(root, entries)
+
+        return {
+            "ok": True,
+            "relative_path": rel_posix,
+            "wble_tracked": matched_key is not None,
+            "manifest_key": matched_key,
+        }
+
+    def restore_ignored_item(self, manifest_key: str) -> dict[str, Any]:
+        """Clear a sticky deleted tombstone so the item can be re-downloaded on next WBLE sync."""
+        root, _ = self._require_config()
+        entries = load_manifest(root)
+        if manifest_key not in entries:
+            raise ValueError(f"Unknown manifest key: {manifest_key!r}")
+        entry = restore_deleted_entry(entries, manifest_key)
+        save_manifest(root, entries)
+        state = self._read_sync_state(root)
+        self._write_sync_state(root, pending_restores=[*state["pending_restores"], manifest_key])
+        return {
+            "ok": True,
+            "manifest_key": manifest_key,
+            "entry": entry.to_dict(),
+            "message": f"Restored '{entry.title}'. Click Sync from WBLE to re-download it.",
+        }
+
+    def open_in_edge(self, relative_path: str) -> dict[str, Any]:
+        """Open a validated study file inside Microsoft Edge (or OS default fallback)."""
+        root, _ = self._require_config()
+        raw = str(relative_path or "").strip()
+        if not raw or raw == ".":
+            raise ValueError(f"Invalid file path: {relative_path!r}")
+        target = ensure_within_root(root, Path(raw))
+        rel_parts = target.relative_to(root).parts
+        if target == root or ".git" in rel_parts:
+            raise ValueError(f"Cannot open internal Git path: {relative_path!r}")
+        if not target.is_file():
+            raise FileNotFoundError(f"File not found: {relative_path}")
+        self._open_abs_in_edge(target)
+        return {"ok": True, "path": str(target)}
+
+    def open_folder(self, relative_path: str = "") -> dict[str, Any]:
+        """Open Windows Explorer at the library folder or selecting the given file."""
+        root, _ = self._require_config()
+        raw = str(relative_path or "").strip()
+        if not raw or raw == ".":
+            self._open_abs_in_explorer(root)
+            return {"ok": True, "path": str(root)}
+        target = ensure_within_root(root, Path(raw))
+        rel_parts = target.relative_to(root).parts
+        if ".git" in rel_parts:
+            raise ValueError(f"Cannot open internal Git path: {relative_path!r}")
+        if not target.exists():
+            raise FileNotFoundError(f"Path not found: {relative_path}")
+        self._open_abs_in_explorer(target)
+        return {"ok": True, "path": str(target)}
+
+    def sync_now(self) -> dict[str, Any]:
+        """Commit local study changes under the 95 MB guard and sync with the Git remote."""
+        root, cfg = self._require_config()
+        if not (root / ".git").exists():
+            init_library_repo(root, remote_url=cfg.remote_url or None, branch=cfg.branch)
+        try:
+            result = sync_library(root, device_name=cfg.device_name, branch=cfg.branch)
+        except FileLockedError as exc:
+            return {
+                "committed": False,
+                "pushed": False,
+                "offline": False,
+                "auto_merged_pdfs": [],
+                "conflicts": [c.to_dict() for c in get_active_conflicts(root)],
+                "oversized_warnings": [],
+                "locked_file": str(exc.path),
+                "message": f"File is open or locked (close it in Edge and retry): {exc.path}",
+            }
+        data = result.to_dict()
+        data["locked_file"] = None
+        return data
+
+    def get_history(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent Git sync/extract commits with changed relative file paths."""
+        root, _ = self._require_config()
+        if not (root / ".git").exists():
+            return []
+        return [commit.to_dict() for commit in git_get_history(root, limit=limit)]
+
+    def preview_history_file(self, commit_sha: str, relative_path: str) -> dict[str, Any]:
+        """Extract a historical file version into `.wble-organizer/local/previews/` and open it in Edge."""
+        root, _ = self._require_config()
+        self._validate_study_file_path(root, relative_path)
+        try:
+            preview_path = extract_version_to_temp(root, commit_sha, relative_path)
+        except FileLockedError as exc:
+            return {
+                "ok": False,
+                "locked_file": str(exc.path),
+                "message": f"Preview file is currently open in Edge: {exc.path}",
+            }
+        self._open_abs_in_edge(preview_path)
+        return {
+            "ok": True,
+            "preview_path": str(preview_path),
+            "relative_path": _normalize_rel_posix(relative_path),
+            "commit_sha": commit_sha,
+        }
+
+    def restore_history_file(self, commit_sha: str, relative_path: str) -> dict[str, Any]:
+        """Restore a historical file version cleanly as a new Git commit."""
+        root, cfg = self._require_config()
+        self._validate_study_file_path(root, relative_path)
+        try:
+            new_sha = restore_file_version(
+                root,
+                commit_sha,
+                relative_path,
+                device_name=cfg.device_name,
+            )
+        except FileLockedError as exc:
+            return {
+                "ok": False,
+                "locked_file": str(exc.path),
+                "message": f"Cannot restore while file is open in Edge: {exc.path}",
+            }
+        return {
+            "ok": True,
+            "commit_sha": new_sha,
+            "relative_path": _normalize_rel_posix(relative_path),
+        }
+
+    def preview_merged_pdf(
+        self,
+        conflict_path: str,
+        resolutions: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Generate a temporary merged PDF preview for an active conflict and open it in Edge."""
+        root, _ = self._require_config()
+        self._validate_study_file_path(root, conflict_path)
+        try:
+            preview_path = preview_conflict_pdf(root, conflict_path, pdf_resolutions=resolutions or {})
+        except FileLockedError as exc:
+            return {
+                "ok": False,
+                "locked_file": str(exc.path),
+                "message": f"Preview PDF is currently open in Edge: {exc.path}",
+            }
+        self._open_abs_in_edge(preview_path)
+        return {
+            "ok": True,
+            "preview_path": str(preview_path),
+            "conflict_path": _normalize_rel_posix(conflict_path),
+        }
+
+    def resolve_conflict(
+        self,
+        conflict_path: str,
+        choice: str,
+        resolutions: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve one active conflict using `local`, `remote`, `both`, or `merge`."""
+        root, _ = self._require_config()
+        self._validate_study_file_path(root, conflict_path)
+        try:
+            resolve_sync_conflict(root, conflict_path, choice, pdf_resolutions=resolutions)
+        except FileLockedError as exc:
+            return {
+                "ok": False,
+                "locked_file": str(exc.path),
+                "message": f"Cannot apply resolution while file is open in Edge: {exc.path}",
+            }
+        remaining = get_active_conflicts(root)
+        return {
+            "ok": True,
+            "conflict_path": _normalize_rel_posix(conflict_path),
+            "remaining_conflicts": [c.to_dict() for c in remaining],
+            "remaining_count": len(remaining),
+        }
+
+    def complete_merge(self) -> dict[str, Any]:
+        """Commit resolved merge conflicts and push to the configured remote branch."""
+        root, cfg = self._require_config()
+        result = complete_merge_and_push(root, device_name=cfg.device_name, branch=cfg.branch)
+        data = result.to_dict()
+        data["locked_file"] = None
+        return data

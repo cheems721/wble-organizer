@@ -35,6 +35,7 @@ __all__ = [
     "check_session_alive",
     "cookies_from_webview",
     "js_fetch_resource_bytes",
+    "open_child_wble_login_window",
     "open_wble_login_window",
     "parse_enrolled_courses",
 ]
@@ -153,16 +154,14 @@ def js_fetch_resource_bytes(window: Any, url: str, timeout: float = 30.0) -> byt
     return base64.b64decode(str(payload.get("b64") or ""))
 
 
-def open_wble_login_window(
-    profile_dir: Path,
+def _create_login_window_and_poller(
     on_authenticated: Callable[[dict[str, str], str], None],
-    poll_interval_seconds: float = 0.5,
-) -> None:
-    """Open an interactive Edge WebView2 window for UTAR login and invoke callback on success."""
-    resolved_profile = Path(profile_dir)
-    resolved_profile.mkdir(parents=True, exist_ok=True)
-
+    poll_interval_seconds: float,
+) -> tuple[threading.Event, threading.Event, list[BaseException], Callable[[], None]]:
     closed = threading.Event()
+    authenticated = threading.Event()
+    auth_errors: list[BaseException] = []
+
     window = webview.create_window(
         "WBLE Organizer - UTAR Login",
         WBLE_LOGIN_URL,
@@ -178,34 +177,87 @@ def open_wble_login_window(
     window.events.closed += _mark_closed
 
     def _poll_until_authenticated() -> None:
-        while not closed.is_set():
-            if not window.events.loaded.is_set():
-                closed.wait(min(poll_interval_seconds, 0.25))
-                continue
+        try:
+            while not closed.is_set():
+                if not window.events.loaded.is_set():
+                    closed.wait(min(poll_interval_seconds, 0.25))
+                    continue
 
-            try:
-                current_url = window.get_current_url() or ""
-                parsed = urlparse(current_url)
-                on_wble_host = (parsed.hostname or "").lower() == WBLE_HOST.lower()
-                off_login_page = "/login/index.php" not in parsed.path.lower()
-                if on_wble_host and off_login_page and bool(window.evaluate_js(_LOGIN_DOM_CHECK_JS)):
-                    cookies = cookies_from_webview(window.get_cookies())
-                    user_agent = str(window.evaluate_js("navigator.userAgent") or "")
+                matched_auth: tuple[dict[str, str], str] | None = None
+                try:
+                    current_url = window.get_current_url() or ""
+                    parsed = urlparse(current_url)
+                    on_wble_host = (parsed.hostname or "").lower() == WBLE_HOST.lower()
+                    off_login_page = "/login/index.php" not in parsed.path.lower()
+                    if on_wble_host and off_login_page and bool(window.evaluate_js(_LOGIN_DOM_CHECK_JS)):
+                        cookies = cookies_from_webview(window.get_cookies())
+                        user_agent = str(window.evaluate_js("navigator.userAgent") or "")
+                        matched_auth = (cookies, user_agent)
+                except Exception:
+                    # Navigation transitions can momentarily invalidate DOM/JS queries; retry next tick.
+                    if closed.is_set():
+                        return
+
+                if matched_auth is not None:
+                    cookies, user_agent = matched_auth
                     try:
                         on_authenticated(cookies, user_agent)
+                        authenticated.set()
+                    except BaseException as exc:
+                        auth_errors.append(exc)
                     finally:
                         window.destroy()
                     return
-            except Exception:
-                # Navigation transitions can momentarily invalidate DOM/JS queries; retry next tick.
-                if closed.is_set():
-                    return
 
-            closed.wait(poll_interval_seconds)
+                closed.wait(poll_interval_seconds)
+        finally:
+            closed.set()
+
+    return closed, authenticated, auth_errors, _poll_until_authenticated
+
+
+def open_child_wble_login_window(
+    on_authenticated: Callable[[dict[str, str], str], None],
+    poll_interval_seconds: float = 0.5,
+    profile_dir: Path | None = None,
+) -> bool:
+    """Open a child WebView2 UTAR login window on an already-running pywebview event loop."""
+    if profile_dir is not None:
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
+
+    closed, authenticated, auth_errors, poll_fn = _create_login_window_and_poller(
+        on_authenticated,
+        poll_interval_seconds,
+    )
+    poller = threading.Thread(target=poll_fn, daemon=True)
+    poller.start()
+    closed.wait()
+    poller.join(timeout=2.0)
+
+    if auth_errors:
+        raise auth_errors[0]
+    return authenticated.is_set()
+
+
+def open_wble_login_window(
+    profile_dir: Path,
+    on_authenticated: Callable[[dict[str, str], str], None],
+    poll_interval_seconds: float = 0.5,
+) -> None:
+    """Open an interactive Edge WebView2 window for UTAR login and invoke callback on success."""
+    resolved_profile = Path(profile_dir)
+    resolved_profile.mkdir(parents=True, exist_ok=True)
+
+    _, _, auth_errors, poll_fn = _create_login_window_and_poller(
+        on_authenticated,
+        poll_interval_seconds,
+    )
 
     webview.start(
-        _poll_until_authenticated,
+        poll_fn,
         gui="edgechromium",
         private_mode=False,
         storage_path=str(resolved_profile),
     )
+    if auth_errors:
+        raise auth_errors[0]
