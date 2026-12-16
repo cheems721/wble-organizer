@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>WBLE Organizer</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <div class="app-shell">
+    <div class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+            <path d="M9 10h6"></path>
+            <path d="M9 6h6"></path>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <p class="brand-title">WBLE Organizer</p>
+          <p class="brand-subtitle">UTAR Study Library</p>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Workspace views">
+        <button type="button" class="nav-item active" data-view="courses" aria-current="page">
+          <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path>
+            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path>
+          </svg>
+          <span class="nav-label">Courses &amp; Extract</span>
+          <kbd class="nav-kbd" aria-hidden="true">Alt+1</kbd>
+        </button>
+
+        <button type="button" class="nav-item" data-view="files">
+          <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path>
+          </svg>
+          <span class="nav-label">Files &amp; Organize</span>
+          <kbd class="nav-kbd" aria-hidden="true">Alt+2</kbd>
+        </button>
+
+        <button type="button" class="nav-item" data-view="sync">
+          <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+            <path d="M3 3v5h5"></path>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+            <path d="M16 16h5v5"></path>
+          </svg>
+          <span class="nav-label">Sync &amp; History</span>
+          <kbd class="nav-kbd" aria-hidden="true">Alt+3</kbd>
+        </button>
+
+        <button type="button" class="nav-item" data-view="conflicts" id="nav-conflicts">
+          <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path>
+            <path d="M12 9v4"></path>
+            <path d="M12 17h.01"></path>
+          </svg>
+          <span class="nav-label">Conflicts</span>
+          <span class="badge badge-danger hidden" id="conflicts-badge" aria-hidden="true">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-meta-card">
+          <div class="device-meta">
+            <span class="meta-label">Device</span>
+            <span class="device-pill" id="sidebar-device">Not set</span>
+          </div>
+          <div class="device-meta">
+            <span class="meta-label">Library</span>
+            <span class="meta-path" id="sidebar-library-path" title="">Not configured</span>
+          </div>
+        </div>
+
+        <div class="sidebar-footer-actions">
+          <button type="button" class="btn btn-secondary btn-sm btn-flex" id="btn-toggle-settings" aria-controls="onboarding-panel" aria-expanded="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+            <span>Settings</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm btn-icon-only" id="btn-toggle-theme" aria-label="Switch to dark theme" title="Toggle light/dark theme">
+            <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+            <svg class="icon-sun hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2"></path>
+              <path d="M12 20v2"></path>
+              <path d="m4.93 4.93 1.41 1.41"></path>
+              <path d="m17.66 17.66 1.41 1.41"></path>
+              <path d="M2 12h2"></path>
+              <path d="M20 12h2"></path>
+              <path d="m6.34 17.66-1.41 1.41"></path>
+              <path d="m19.07 4.93-1.41 1.41"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <main class="main-area" id="main-content" tabindex="-1">
+      <header class="topbar">
+        <div class="topbar-heading">
+          <h1 class="view-title" id="view-title" tabindex="-1">Courses &amp; Extract</h1>
+          <p class="view-subtitle" id="view-subtitle">Pick your subjects and pull new WBLE materials straight into sorted folders.</p>
+        </div>
+        <div class="topbar-actions" id="topbar-status-pills">
+          <span class="pill pill-muted" id="pill-wble-session">WBLE: Sign in on sync</span>
+          <span class="pill pill-muted" id="pill-sync-ahead">Setup needed</span>
+        </div>
+      </header>
+
+      <div id="toast-container" class="toast-container"></div>
+
+      <!-- View 1: Courses & Extract -->
+      <section class="view active" id="view-courses" aria-label="Courses and extraction">
+        <div class="card onboarding-card hidden" id="onboarding-panel">
+          <div class="card-header">
+            <div>
+              <h3>Set up your study library</h3>
+              <p class="muted-text">Pick a local folder for your course files, name this PC, and optionally link a private GitHub repo to sync with your other computer.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-close-settings">Close</button>
+          </div>
+          <div class="form-grid">
+            <div class="field field-wide">
+              <label for="input-library-root">Local Study Library Folder</label>
+              <div class="input-row">
+                <input type="text" id="input-library-root" placeholder="C:\Users\You\Documents\UTAR Library" autocomplete="off" aria-describedby="hint-library-root">
+                <button type="button" class="btn btn-secondary" id="btn-browse-folder">Browse...</button>
+              </div>
+              <span class="field-hint" id="hint-library-root">Files are stored as normal Windows folders you can open and highlight directly in Edge.</span>
+            </div>
+            <div class="field">
+              <label for="input-device-name">This PC's Name</label>
+              <input type="text" id="input-device-name" placeholder="Laptop" autocomplete="off" aria-describedby="hint-device-name">
+              <span class="field-hint" id="hint-device-name">Shown in version history (for example: Laptop or Home PC).</span>
+            </div>
+            <div class="field">
+              <label for="input-branch">Git Branch</label>
+              <input type="text" id="input-branch" value="main" placeholder="main" autocomplete="off">
+            </div>
+            <div class="field field-wide">
+              <label for="input-remote-url">Private Git Remote URL (optional)</label>
+              <input type="text" id="input-remote-url" placeholder="https://github.com/username/utar-notes.git" autocomplete="off" aria-describedby="hint-remote-url">
+              <span class="field-hint" id="hint-remote-url">Leave blank to work locally only. Add a private repo URL anytime to sync across devices.</span>
+            </div>
+          </div>
+          <div class="card-actions">
+            <button type="button" class="btn btn-primary" id="btn-save-config">Save &amp; Initialize Library</button>
+          </div>
+        </div>
+
+        <div class="card action-banner" id="courses-action-bar">
+          <div class="action-stats">
+            <div class="stat-item">
+              <span class="stat-label">Last WBLE Pull</span>
+              <strong class="tabular-num" id="last-wble-sync">Never</strong>
+            </div>
+            <div class="stat-divider" aria-hidden="true"></div>
+            <div class="stat-item">
+              <span class="stat-label">Active Courses</span>
+              <strong class="tabular-num" id="enabled-courses-count">0 / 0</strong>
+            </div>
+          </div>
+          <div class="action-buttons">
+            <button type="button" class="btn btn-primary btn-lg" id="btn-sync-wble">
+              <svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" x2="12" y1="15" y2="3"></line>
+              </svg>
+              <span class="btn-label">Sync from WBLE</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="card hidden" id="extract-progress-card" role="region" aria-label="Extraction progress">
+          <div class="card-header">
+            <h3>Extraction Progress</h3>
+            <span class="badge badge-info" id="extract-progress-state">Running</span>
+          </div>
+          <ul class="log-list" id="extract-progress-log" aria-live="polite"></ul>
+        </div>
+
+        <div class="card hidden" id="extract-summary-card">
+          <div class="card-header">
+            <div>
+              <h3>Latest WBLE Pull Summary</h3>
+              <p class="muted-text">New slides and updates were sorted automatically. Your existing annotated PDFs are never overwritten.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-files">Browse Files</button>
+          </div>
+          <div class="summary-grid" id="extract-summary-stats"></div>
+          <div id="extract-summary-files-wrap" class="hidden">
+            <h4 class="section-mini-title">New &amp; Updated Files</h4>
+            <ul class="compact-file-list" id="extract-summary-files"></ul>
+          </div>
+          <div id="extract-summary-warnings-wrap" class="hidden">
+            <h4 class="section-mini-title">Warnings</h4>
+            <ul class="warning-list" id="extract-summary-warnings"></ul>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Enrolled Courses</h3>
+              <p class="muted-text">Uncheck non-academic modules you don't want to download, or rename any course folder below.</p>
+            </div>
+          </div>
+          <div id="courses-empty" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+              </svg>
+            </div>
+            <p class="empty-title">No courses pulled yet</p>
+            <p class="empty-desc">Save your study library folder above, then click <strong>Sync from WBLE</strong> to sign in and discover your enrolled courses.</p>
+          </div>
+          <div class="course-list" id="courses-list"></div>
+        </div>
+      </section>
+
+      <!-- View 2: Files & Organize -->
+      <section class="view" id="view-files" aria-label="Files and organization">
+        <div class="card filter-bar">
+          <div class="filter-controls">
+            <select id="filter-course" aria-label="Filter by course">
+              <option value="">All Courses</option>
+            </select>
+            <select id="filter-category" aria-label="Filter by category">
+              <option value="">All Categories</option>
+            </select>
+            <div class="search-input-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.3-4.3"></path>
+              </svg>
+              <input type="search" id="filter-search" placeholder="Search files or subfolders... (Ctrl+K)" aria-label="Search files or subfolders">
+            </div>
+          </div>
+          <div class="filter-row-bottom">
+            <div class="chip-group" role="group" aria-label="Quick status filters">
+              <button type="button" class="chip active" data-chip="all" aria-pressed="true">All</button>
+              <button type="button" class="chip" data-chip="attention" aria-pressed="false">Needs Review</button>
+              <button type="button" class="chip" data-chip="wble" aria-pressed="false">WBLE</button>
+              <button type="button" class="chip" data-chip="personal" aria-pressed="false">Personal</button>
+            </div>
+            <div class="filter-actions">
+              <span class="files-count-label tabular-num" id="files-count-label">0 files</span>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-reset-filters">Reset Filters</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-open-library-folder">Open Folder</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-files">Refresh</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-wrap">
+            <table class="files-table">
+              <colgroup>
+                <col class="col-file">
+                <col class="col-course">
+                <col class="col-status">
+                <col class="col-size">
+                <col class="col-actions-w">
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col">File</th>
+                  <th scope="col">Course &amp; Category</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Size</th>
+                  <th scope="col" class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="files-tbody"></tbody>
+            </table>
+          </div>
+          <div id="files-empty" class="empty-state hidden">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path>
+              </svg>
+            </div>
+            <p class="empty-title">No matching files</p>
+            <p class="empty-desc">Try clearing your search or category filter, or run a WBLE sync to download course materials.</p>
+          </div>
+        </div>
+
+        <details class="card drawer-card" id="ignored-drawer">
+          <summary class="drawer-summary">
+            <svg class="drawer-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="9 18 15 12 9 6"></polyline>
+            </svg>
+            <span>Ignored WBLE Items</span>
+            <span class="badge badge-muted tabular-num" id="ignored-count">0</span>
+          </summary>
+          <p class="muted-text drawer-hint">WBLE files you delete stay skipped on future syncs. Restore any item here to download it again on your next WBLE pull.</p>
+          <div id="ignored-list" class="ignored-list"></div>
+          <div id="ignored-empty" class="empty-state empty-state-compact">No ignored WBLE items.</div>
+        </details>
+      </section>
+
+      <!-- View 3: Sync & History -->
+      <section class="view" id="view-sync" aria-label="Sync and version history">
+        <div class="card action-banner">
+          <div class="action-stats">
+            <div class="stat-item">
+              <span class="stat-label">This PC</span>
+              <strong id="sync-device-badge">Not set</strong>
+            </div>
+            <div class="stat-divider" aria-hidden="true"></div>
+            <div class="stat-item">
+              <span class="stat-label">Local Changes</span>
+              <strong class="tabular-num" id="sync-local-changes">0</strong>
+            </div>
+            <div class="stat-divider" aria-hidden="true"></div>
+            <div class="stat-item">
+              <span class="stat-label">Ahead / Behind</span>
+              <strong class="tabular-num" id="sync-ahead-behind">0 / 0</strong>
+            </div>
+          </div>
+          <div class="action-buttons">
+            <button type="button" class="btn btn-primary btn-lg" id="btn-sync-now">
+              <svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span class="btn-label">Sync Now</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="alert alert-danger hidden" id="locked-file-banner" role="alert">
+          <div>
+            <strong>File open or locked in Edge</strong>
+            <p id="locked-file-message"></p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-retry-sync">Retry Sync</button>
+        </div>
+
+        <div class="alert alert-warning hidden" id="oversized-banner" role="status">
+          <div>
+            <strong>Files over 95 MB were kept local</strong>
+            <p>GitHub rejects files larger than 100 MB, so these were skipped while everything else synced:</p>
+            <ul class="warning-list" id="oversized-warnings-list"></ul>
+          </div>
+        </div>
+
+        <div class="alert alert-info hidden" id="sync-result-banner" role="status">
+          <p id="sync-result-message"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Version History</h3>
+              <p class="muted-text">Every sync saves a snapshot. Preview any older PDF in Edge or restore it cleanly without losing later work.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-history">Refresh</button>
+          </div>
+          <div id="history-empty" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polyline points="12 6 12 12 16 14"></polyline>
+              </svg>
+            </div>
+            <p class="empty-title">No snapshots yet</p>
+            <p class="empty-desc">Click <strong>Sync Now</strong> to save your first study library snapshot.</p>
+          </div>
+          <div id="history-list" class="history-list"></div>
+        </div>
+      </section>
+
+      <!-- View 4: Conflicts -->
+      <section class="view" id="view-conflicts" aria-label="Sync conflict resolution">
+        <div class="alert alert-success hidden" id="complete-merge-bar" role="status">
+          <div>
+            <strong>All conflicts resolved</strong>
+            <p>Everything is ready. Click Complete Merge &amp; Push to save your choices and sync with GitHub.</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-complete-merge">Complete Merge &amp; Push</button>
+        </div>
+
+        <div id="conflicts-empty" class="card empty-state">
+          <div class="empty-icon empty-icon-success" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
+              <polyline points="22 4 12 14.01 9 11.01"></polyline>
+            </svg>
+          </div>
+          <p class="empty-title">All caught up</p>
+          <p class="empty-desc">No active sync conflicts right now. Non-overlapping PDF highlights merge automatically when you sync.</p>
+        </div>
+        <div id="conflicts-list" class="conflicts-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Move File Modal -->
+  <div class="modal-backdrop hidden" id="move-modal" role="dialog" aria-modal="true" aria-labelledby="move-modal-title" aria-describedby="move-modal-file">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3 id="move-modal-title">Move File</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-move-cancel" aria-label="Close move dialog">Close</button>
+      </div>
+      <p class="muted-text mono-path" id="move-modal-file"></p>
+      <div class="form-grid">
+        <div class="field field-wide">
+          <label for="move-category-select">Destination Category</label>
+          <select id="move-category-select"></select>
+        </div>
+        <div class="field field-wide">
+          <label for="move-subfolder-input">Optional Subfolder (for example: Drafts/Week 3)</label>
+          <input type="text" id="move-subfolder-input" placeholder="Leave blank for category root" autocomplete="off">
+        </div>
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn btn-secondary" id="btn-move-cancel-secondary">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btn-move-confirm">Move File</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Action Modal -->
+  <div class="modal-backdrop hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-message">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3 id="confirm-modal-title">Confirm Action</h3>
+      </div>
+      <p id="confirm-modal-message" class="muted-text"></p>
+      <div class="card-actions">
+        <button type="button" class="btn btn-secondary" id="btn-confirm-cancel">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-ok">Confirm</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
