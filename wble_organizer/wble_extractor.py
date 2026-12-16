@@ -46,6 +46,13 @@ _MIME_EXT_OVERRIDES: dict[str, str] = {
 _CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*([^;]+)", re.IGNORECASE)
 _CD_FILENAME_RE = re.compile(r'filename\s*=\s*(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
 
+mimetypes.init()
+_RECOGNIZED_EXTENSIONS: frozenset[str] = (
+    frozenset(_MIME_EXT_OVERRIDES.values())
+    | frozenset(ext.lower() for ext in mimetypes.types_map)
+    | frozenset({".rar", ".7z", ".tar", ".gz", ".md", ".ipynb", ".webp", ".svg", ".m4a", ".wav"})
+)
+
 
 @dataclass
 class _FetchResult:
@@ -176,10 +183,16 @@ def _mime_extension(content_type: str) -> str:
     return guessed or ""
 
 
+def _has_recognized_extension(name: str) -> bool:
+    suffix = Path(name).suffix.lower()
+    return bool(suffix) and suffix in _RECOGNIZED_EXTENSIONS
+
+
 def _append_ext_if_missing(name: str, ext: str) -> str:
     if not ext:
         return name
-    if Path(name).suffix.lower() == ext.lower() or Path(name).suffix:
+    suffix = Path(name).suffix.lower()
+    if suffix == ext.lower() or _has_recognized_extension(name):
         return name
     return f"{name}{ext}"
 
@@ -569,13 +582,11 @@ def extract_course(
     course_url = f"https://{WBLE_HOST}/course/view.php?id={course.course_id}"
     _emit_progress(on_progress, f"Fetching course {course_folder}...")
     course_fetch = _fetch_with_redirect_guard(client, course_url)
-    if (
-        course_fetch.external_url is not None
-        or course_fetch.response is None
-        or not is_logged_in_html(course_fetch.response.text)
-    ):
+    if course_fetch.external_url is not None or course_fetch.response is None:
         raise SessionExpiredError("WBLE session expired while loading course page.")
     course_fetch.response.raise_for_status()
+    if not is_logged_in_html(course_fetch.response.text):
+        raise SessionExpiredError("WBLE session expired while loading course page.")
 
     resources = parse_course_page(course_fetch.response.text, course.course_id, base_url=f"https://{WBLE_HOST}")
     intrinsic_cats = {res.module_id: classify_resource(res) for res in resources}
@@ -614,6 +625,10 @@ def extract_course(
             fetch = _fetch_with_redirect_guard(client, res.url, headers=cond_headers)
         except httpx.TooManyRedirects as exc:
             summary.warnings.append(str(exc))
+            continue
+
+        if fetch.external_url is None and fetch.response is not None and fetch.response.status_code >= 400:
+            summary.warnings.append(f"HTTP {fetch.response.status_code} fetching {res.url}")
             continue
 
         if (

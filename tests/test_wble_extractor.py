@@ -289,3 +289,90 @@ def test_external_iframe_url_and_filename_resolution_edge_cases(tmp_path: Path):
     assert entries["901::"].relative_path == "UECM1723 Math/Lecture/Week 1 Notes.pdf"
     assert entries["902::"].relative_path == "UECM1723 Math/Lecture/Safe Doc.pdf"
 
+
+def test_dotted_title_and_dotted_url_segment_append_mime_extension(tmp_path: Path):
+    course_html = (
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=1">Out</a>'
+        '<table><tr id="section-1"><td><ul>'
+        '<li class="activity resource" id="module-910"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=910"><img class="activityicon" src="pdf.gif"><span>1.1 Introduction</span></a></li>'
+        '<li class="activity resource" id="module-911"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=911"><img class="activityicon" src="word.gif"><span>Chapter 2.3 Notes</span></a></li>'
+        '<li class="activity resource" id="module-912"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=912"><img class="activityicon" src="pdf.gif"><span>Summary Link</span></a></li>'
+        '<li class="activity resource" id="module-913"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=913"><img class="activityicon" src="pdf.gif"><span>AlreadyNamed.pdf</span></a></li>'
+        '</ul></td></tr></table>'
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "course/view.php" in u:
+            return httpx.Response(200, text=course_html, headers={"content-type": "text/html"})
+        if "id=910" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 intro", headers={"content-type": "application/pdf"})
+        if "id=911" in u:
+            return httpx.Response(
+                200,
+                content=b"PK\x03\x04docx",
+                headers={"content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+            )
+        if "id=912" in u:
+            return httpx.Response(
+                200,
+                text='<a href="https://ewble-sl.utar.edu.my/login/logout.php">o</a><iframe src="https://ewble-sl.utar.edu.my/file.php/16240/2.4_Summary"></iframe>',
+                headers={"content-type": "text/html"},
+            )
+        if "2.4_Summary" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 summary", headers={"content-type": "application/pdf"})
+        if "id=913" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 named", headers={"content-type": "application/pdf"})
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    entries: dict[str, ManifestEntry] = {}
+    summary = extract_course(client, Course("16240", "UECM1723 Math", "UECM1723 Math", True), tmp_path, entries)
+
+    assert summary.downloaded == 4
+    assert entries["910::"].relative_path == "UECM1723 Math/Lecture/1.1 Introduction.pdf"
+    assert entries["911::"].relative_path == "UECM1723 Math/Lecture/Chapter 2.3 Notes.docx"
+    assert entries["912::"].relative_path == "UECM1723 Math/Lecture/2.4_Summary.pdf"
+    assert entries["913::"].relative_path == "UECM1723 Math/Lecture/AlreadyNamed.pdf"
+
+
+def test_http_error_html_pages_warn_and_continue_without_session_expired(tmp_path: Path):
+    course_html = (
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=1">Out</a>'
+        '<table><tr id="section-1"><td><ul>'
+        '<li class="activity resource" id="module-920"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=920"><img class="activityicon" src="pdf.gif"><span>Apache 404</span></a></li>'
+        '<li class="activity resource" id="module-921"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=921"><img class="activityicon" src="pdf.gif"><span>Moodle 500</span></a></li>'
+        '<li class="activity resource" id="module-922"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=922"><img class="activityicon" src="pdf.gif"><span>Valid Lecture</span></a></li>'
+        '</ul></td></tr></table>'
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "course/view.php" in u:
+            return httpx.Response(200, text=course_html, headers={"content-type": "text/html"})
+        if "id=920" in u:
+            # Server 404 HTML page without Moodle logout link must warn, not raise SessionExpiredError
+            return httpx.Response(404, text="<html><body><h1>404 Not Found</h1></body></html>", headers={"content-type": "text/html"})
+        if "id=921" in u:
+            # Moodle 500 HTML page with logout link and an embedded file.php link must warn and not download
+            return httpx.Response(
+                500,
+                text='<a href="https://ewble-sl.utar.edu.my/login/logout.php">o</a><a href="https://ewble-sl.utar.edu.my/file.php/16240/broken.pdf">broken</a>',
+                headers={"content-type": "text/html"},
+            )
+        if "id=922" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 valid", headers={"content-type": "application/pdf"})
+        raise AssertionError(f"Must not fetch broken link: {u}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    entries: dict[str, ManifestEntry] = {}
+    summary = extract_course(client, Course("16240", "UECM1723 Math", "UECM1723 Math", True), tmp_path, entries)
+
+    assert summary.downloaded == 1
+    assert len(summary.warnings) == 2
+    assert any("HTTP 404" in w for w in summary.warnings)
+    assert any("HTTP 500" in w for w in summary.warnings)
+    assert "920::" not in entries and "921::" not in entries
+    assert entries["922::"].relative_path == "UECM1723 Math/Lecture/Valid Lecture.pdf"
+
+
