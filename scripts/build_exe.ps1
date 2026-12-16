@@ -12,7 +12,7 @@ try {
         throw "Virtual environment not found at $PyExe. Run 'Launch WBLE Organizer.bat' or create .venv first."
     }
 
-    & $PyExe -c "import PyInstaller" 2>$null
+    & $PyExe -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Installing PyInstaller into .venv..."
         & (Join-Path $RepoRoot ".venv\Scripts\pip.exe") install pyinstaller
