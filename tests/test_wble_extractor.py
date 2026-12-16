@@ -569,3 +569,35 @@ def test_secondary_collision_loop_and_cross_day_conflict_dedup(
     assert not (existing_dir / "Question (m950 2) (WBLE Updated 2026-12-17).pdf").exists()
 
 
+def test_deep_parent_path_collision_and_conflict_terminate_with_unique_names(tmp_path: Path):
+    from wble_organizer.wble_extractor import _resolve_conflict_path, _resolve_new_target_path
+
+    # Build a library root + deep course/category/subdir so len(str(parent_dir)) == 224 (allowed_len == 10 < reserved)
+    deep_root = tmp_path / "L"
+    course_folder = "UECM1723"
+    base_len = len(str(deep_root / course_folder / "Others")) + 1
+    pad_len = max(1, 224 - base_len)
+    subdir = "S" * pad_len
+    parent_dir = deep_root / course_folder / "Others" / subdir
+    parent_dir.mkdir(parents=True)
+    assert 220 <= len(str(parent_dir)) <= 226
+
+    # Collision on deep path must terminate with distinct non-colliding paths
+    entries: dict[str, ManifestEntry] = {}
+    first = _resolve_new_target_path(deep_root, course_folder, "Others", "Topic.pdf", "101", entries, "101::", folder_subdir=subdir)
+    first.write_bytes(b"first")
+    second = _resolve_new_target_path(deep_root, course_folder, "Others", "Topic.pdf", "102", entries, "102::", folder_subdir=subdir)
+    assert second != first and not second.exists()
+
+    # Conflict copy collision on deep path must also terminate cleanly with a distinct path
+    local_pdf = parent_dir / "Notes.pdf"
+    local_pdf.write_bytes(b"local-annotated")
+    first_conflict, reused1 = _resolve_conflict_path(local_pdf, deep_root, "sha-v2")
+    assert reused1 is False
+    first_conflict.write_bytes(b"different-old-conflict")
+    second_conflict, reused2 = _resolve_conflict_path(local_pdf, deep_root, "sha-v2")
+    assert reused2 is False
+    assert second_conflict != first_conflict and not second_conflict.exists()
+
+
+

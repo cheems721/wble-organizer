@@ -345,6 +345,7 @@ def _clamp_with_suffix(
     stem: str,
     tag: str,
     ext: str,
+    fallback_counter: int | None = None,
     max_total_len: int = 235,
 ) -> str:
     candidate = f"{stem}{tag}{ext}"
@@ -354,7 +355,14 @@ def _clamp_with_suffix(
         return candidate
     reserved = len(tag) + len(ext)
     if allowed_len <= reserved:
-        return clamp_filename_for_root(library_root, resolved_parent, candidate, max_total_len=max_total_len)
+        short_tag = f"_{fallback_counter}" if fallback_counter is not None else ""
+        short_reserved = len(short_tag) + len(ext)
+        if allowed_len > short_reserved:
+            base = stem[: allowed_len - short_reserved].rstrip(" .") or "f"
+            short_name = f"{base}{short_tag}{ext}"
+        else:
+            short_name = f"f{short_tag}{ext}"
+        return sanitize_filename(short_name, max_len=max(len(short_name), 16))
     trimmed_stem = stem[: allowed_len - reserved].rstrip(" .") or "unnamed"[: max(1, allowed_len - reserved)]
     return f"{trimmed_stem}{tag}{ext}"
 
@@ -391,14 +399,21 @@ def _resolve_new_target_path(
         return target
 
     base_path = Path(filename)
-    counter = 1
-    while True:
+    for counter in range(1, 10_000):
         tag = f" (m{module_id})" if counter == 1 else f" (m{module_id} {counter})"
-        candidate_name = _clamp_with_suffix(resolved_root, parent_dir, base_path.stem, tag, base_path.suffix)
-        target, rel_posix = _candidate_for(candidate_name)
+        candidate_name = _clamp_with_suffix(
+            resolved_root,
+            parent_dir,
+            base_path.stem,
+            tag,
+            base_path.suffix,
+            fallback_counter=counter,
+        )
+        target = ensure_study_path_within_root(resolved_root, parent_dir / candidate_name)
+        rel_posix = target.relative_to(resolved_root).as_posix()
         if not target.exists() and rel_posix.lower() not in active_claimed:
             return target
-        counter += 1
+    raise RuntimeError(f"Could not allocate unique filename for {filename}")
 
 
 def _resolve_conflict_path(local_path: Path, library_root: Path, remote_sha: str) -> tuple[Path, bool]:
@@ -429,16 +444,22 @@ def _resolve_conflict_path(local_path: Path, library_root: Path, remote_sha: str
     if sha256_file(candidate) == remote_sha:
         return candidate, True
 
-    index = 2
-    while True:
+    for index in range(2, 10_000):
         tag_n = f" (WBLE Updated {date_tag} {index})"
-        numbered_name = _clamp_with_suffix(library_root, local_path.parent, local_path.stem, tag_n, local_path.suffix)
+        numbered_name = _clamp_with_suffix(
+            library_root,
+            local_path.parent,
+            local_path.stem,
+            tag_n,
+            local_path.suffix,
+            fallback_counter=index,
+        )
         numbered = ensure_study_path_within_root(library_root, local_path.with_name(numbered_name))
         if not numbered.exists():
             return numbered, False
         if sha256_file(numbered) == remote_sha:
             return numbered, True
-        index += 1
+    raise RuntimeError(f"Could not allocate unique conflict filename for {local_path.name}")
 
 
 def _store_resource_bytes(
