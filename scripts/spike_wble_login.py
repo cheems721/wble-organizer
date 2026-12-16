@@ -49,7 +49,7 @@ def main() -> int:
             resources = parse_course_page(course_resp.text, cid, base_url=f"https://{WBLE_HOST}")
             if resources:
                 res = resources[0]
-                with client.stream("GET", res.url) as probe:
+                with client.stream("GET", res.url, follow_redirects=False) as probe:
                     ctype = probe.headers.get("content-type", "<unknown>")
                     print(f"Resource header check [{res.title}]: HTTP {probe.status_code} ({ctype})")
                 break

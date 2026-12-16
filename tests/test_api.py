@@ -13,11 +13,20 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Highlight
 from pypdf.generic import ArrayObject, DecodedStreamObject, FloatObject, NameObject, TextStringObject
 
-from wble_organizer.api import LocalConfig, OrganizerApi
-from wble_organizer.manifest import load_manifest
+from wble_organizer.api import LocalConfig, OrganizerApi, _default_subprocess_opener
+from wble_organizer.classifier import MAX_COURSE_FOLDER_LEN
+from wble_organizer.manifest import load_courses, load_manifest, save_manifest
 from wble_organizer.models import FileLockedError
 from wble_organizer.wble_extractor import WBLE_HOST
 from wble_organizer.wble_login import WBLE_HOME_URL
+
+
+@pytest.fixture(autouse=True)
+def _isolated_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty_cfg = tmp_path / ".gitconfig_isolated"
+    empty_cfg.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_cfg))
 
 
 def _init_bare_remote(path: Path) -> Path:
@@ -562,6 +571,224 @@ def test_main_entry_point_and_ui_safety(
     assert 'href="styles.css"' in index_html
     assert 'src="app.js"' in index_html
     assert 'src="http' not in index_html and 'href="http' not in index_html
+    assert "Content-Security-Policy" in index_html
+    assert "script-src 'self'" in index_html
     assert "innerHTML" not in app_js
+    assert '"dragover"' in app_js and '"drop"' in app_js and "preventDefault()" in app_js
     assert len(styles_css) > 100
+
+
+def test_api_restore_then_sync_now_concurrency_lock_and_per_course_manifest_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    remote = _init_bare_remote(tmp_path / "remote.git")
+    lib = tmp_path / "Lib"
+    pdf_bytes = _build_pdf_bytes(["Slide"])
+
+    home_html = (
+        "<html><body>"
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=k1">Logout</a>'
+        '<div class="block_course_list">'
+        '<a href="https://ewble-sl.utar.edu.my/course/view.php?id=16240">UECM1723 Math</a>'
+        '<a href="https://ewble-sl.utar.edu.my/course/view.php?id=16241">UEME4253 Project</a>'
+        "</div></body></html>"
+    )
+    course1_html = (
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=k1">Out</a>'
+        '<table><tr id="section-1"><td><ul>'
+        '<li class="activity resource" id="module-101"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=101"><span>Lecture 1</span></a></li>'
+        '</ul></td></tr></table>'
+    )
+    course2_html = (
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=k1">Out</a>'
+        '<table><tr id="section-1"><td><ul>'
+        '<li class="activity resource" id="module-201"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=201"><span>Lecture 2</span></a></li>'
+        '</ul></td></tr></table>'
+    )
+
+    c2_entered = threading.Event()
+    c2_release = threading.Event()
+    manifest_after_c1: dict[str, str] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == WBLE_HOME_URL or u == f"https://{WBLE_HOST}/":
+            return httpx.Response(200, text=home_html, headers={"content-type": "text/html"})
+        if "course/view.php?id=16240" in u:
+            return httpx.Response(200, text=course1_html, headers={"content-type": "text/html"})
+        if "course/view.php?id=16241" in u:
+            # Course 1's manifest must already be persisted on disk before Course 2 finishes!
+            manifest_after_c1.update({k: v.relative_path for k, v in load_manifest(lib).items()})
+            c2_entered.set()
+            assert c2_release.wait(timeout=5.0)
+            return httpx.Response(200, text=course2_html, headers={"content-type": "text/html"})
+        return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    api = OrganizerApi(settings_path=tmp_path / "settings.json", wble_client=client)
+    try:
+        api.configure_library(str(lib), "Laptop", str(remote))
+
+        # Run initial extraction (release gate right away)
+        c2_release.set()
+        res1 = api.start_wble_sync()
+        assert res1["downloaded"] == 2
+        assert "101::" in manifest_after_c1
+
+        # 1. restore_ignored_item -> sync_now() -> start_wble_sync() re-downloads cleanly
+        rel_101 = load_manifest(lib)["101::"].relative_path
+        api.delete_file(rel_101)
+        assert load_manifest(lib)["101::"].deleted is True
+        api.restore_ignored_item("101::")
+        assert load_manifest(lib)["101::"].deleted is False
+
+        sync_res = api.sync_now()
+        assert sync_res["conflicts"] == []
+        assert load_manifest(lib)["101::"].deleted is False  # NOT re-tombstoned!
+
+        res2 = api.start_wble_sync()
+        assert res2["downloaded"] == 1
+        assert (lib / rel_101).is_file()
+
+        # 2. Concurrency lock & list_files non-clobbering during active extraction
+        manifest_after_c1.clear()
+        c2_entered.clear()
+        c2_release.clear()
+
+        save_calls: list[int] = []
+        import wble_organizer.api as api_mod
+
+        orig_save = api_mod.save_manifest
+
+        def tracked_save(root_arg, entries_arg):
+            save_calls.append(len(entries_arg))
+            return orig_save(root_arg, entries_arg)
+
+        monkeypatch.setattr(api_mod, "save_manifest", tracked_save)
+
+        result_holder: dict[str, object] = {}
+
+        def _worker():
+            result_holder["res"] = api.start_wble_sync()
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        assert c2_entered.wait(timeout=5.0)
+        try:
+            for mut_fn in (
+                lambda: api.move_file(rel_101, "Tutorial"),
+                lambda: api.delete_file(rel_101),
+                lambda: api.sync_now(),
+                lambda: api.set_course_enabled("16240", False),
+                lambda: api.rename_course_folder("16240", "Other"),
+                lambda: api.restore_ignored_item("101::"),
+            ):
+                with pytest.raises(RuntimeError, match="running"):
+                    mut_fn()
+
+            # list_files works while extracting without calling save_manifest
+            saves_before_list = len(save_calls)
+            listed = api.list_files()
+            assert len(listed["files"]) >= 1
+            assert len(save_calls) == saves_before_list
+        finally:
+            c2_release.set()
+            t.join(timeout=5.0)
+        assert result_holder["res"]["ok"] is True
+    finally:
+        client.close()
+
+
+def test_api_case_only_rename_folder_allocation_and_security_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = _init_bare_remote(tmp_path / "remote.git")
+    lib = tmp_path / "Lib"
+    pdf_bytes = _build_pdf_bytes(["Note"])
+    client = _build_mock_wble_client(pdf_bytes)
+
+    api = OrganizerApi(settings_path=tmp_path / "settings.json", wble_client=client)
+    try:
+        api.configure_library(str(lib), "Laptop", str(remote))
+        api.start_wble_sync()
+
+        # 1. _allocate_course_folder truncates long base cleanly before appending (course_id)
+        long_title = "UECM9999 " + ("A" * 100)
+        used = {api._allocate_course_folder(long_title, "111", set()).lower()}
+        second = api._allocate_course_folder(long_title, "222", used)
+        assert len(second) <= MAX_COURSE_FOLDER_LEN
+        assert second.endswith(" (222)")
+
+        # 2. Rename to clean name, commit to git, then case-only rename updates NTFS + Git + manifest
+        api.rename_course_folder("16240", "UECM1723 Math")
+        assert api.sync_now()["pushed"] is True
+
+        courses_after_case = api.rename_course_folder("16240", "uecm1723 math")
+        folder_map = {c["course_id"]: c["folder_name"] for c in courses_after_case}
+        assert folder_map["16240"] == "uecm1723 math"
+        assert [p.name for p in lib.iterdir() if p.name.lower() == "uecm1723 math"] == ["uecm1723 math"]
+        assert load_manifest(lib)["101::"].relative_path.startswith("uecm1723 math/")
+        assert any(c.folder_name == "uecm1723 math" for c in load_courses(lib))
+
+        ls_proc = subprocess.run(
+            ["git", "ls-files", "--", "uecm1723 math"],
+            cwd=lib,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert any(line.startswith("uecm1723 math/") for line in ls_proc.stdout.splitlines())
+
+        # 3. Study path guards on open_in_edge, open_folder, delete_file, rename_course_folder, and symlinks
+        for bad_path in (".git/config", ".GIT/HEAD", ".wble-organizer/manifest.json", ".gitignore", "C:rel.pdf"):
+            with pytest.raises(ValueError):
+                api.open_in_edge(bad_path)
+            with pytest.raises(ValueError):
+                api.open_folder(bad_path)
+            with pytest.raises(ValueError):
+                api.delete_file(bad_path)
+        with pytest.raises(ValueError):
+            api.rename_course_folder("16240", ".gitignore")
+
+        # Symlink check on delete_file before resolving
+        import wble_organizer.api as api_mod
+
+        target_file = load_manifest(lib)["101::"].relative_path
+        with monkeypatch.context() as mp:
+            mp.setattr(api_mod, "is_symlink_or_junction", lambda p: Path(p).name == Path(target_file).name)
+            with pytest.raises(ValueError, match="symlink"):
+                api.delete_file(target_file)
+            assert (lib / target_file).is_file()
+
+        # 4. _default_subprocess_opener blocks unsafe extensions when Edge missing and uses -- + URI when found
+        with monkeypatch.context() as mp:
+            mp.setattr(api_mod, "_find_edge_executable", lambda: None)
+            started: list[str] = []
+            mp.setattr(api_mod.os, "startfile", lambda path: started.append(path), raising=False)
+            with pytest.raises(RuntimeError, match="Microsoft Edge not found"):
+                _default_subprocess_opener(["msedge", str(lib / "evil.exe")])
+            _default_subprocess_opener(["msedge", str(lib / target_file)])
+            assert len(started) == 1
+
+            popen_calls: list[list[str]] = []
+            mp.setattr(api_mod, "_find_edge_executable", lambda: r"C:\Edge\msedge.exe")
+            mp.setattr(api_mod.subprocess, "Popen", lambda cmd, **_kw: popen_calls.append(cmd))
+            _default_subprocess_opener(["msedge", str(lib / target_file)])
+            assert popen_calls[0][0] == r"C:\Edge\msedge.exe"
+            assert popen_calls[0][1] == "--"
+            assert popen_calls[0][2].startswith("file:///")
+
+        # 5. _compute_sync_status validates cfg.branch
+        cfg_path = lib / ".wble-organizer" / "local" / "config.json"
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_data["branch"] = "+bad@{0}"
+        cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        with pytest.raises(ValueError):
+            api.get_state()
+    finally:
+        client.close()
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from wble_organizer.models import WbleResource
 from wble_organizer.wble_parser import (
     is_logged_in_html,
+    is_login_page_html,
     parse_course_page,
     parse_enrolled_courses,
 )
@@ -181,4 +182,33 @@ def test_parse_course_page_synthetic_edge_cases() -> None:
         type_hint="",
         section_index=2,
         section_label="",
+    )
+
+
+def test_is_login_page_html_distinguishes_frameset_and_uploaded_html_from_login() -> None:
+    assert is_login_page_html("") is False
+    assert (
+        is_login_page_html(
+            '<frameset rows="100,*">'
+            '<frame src="view.php?id=501&frameset=top"/>'
+            '<frame src="https://ewble-sl.utar.edu.my/file.php/16240/Notes.pdf"/>'
+            "</frameset>"
+        )
+        is False
+    )
+    assert is_login_page_html("<html><body><h1>Uploaded Course HTML</h1></body></html>") is False
+    assert (
+        is_login_page_html(
+            '<form id="login" action="https://ewble-sl.utar.edu.my/login/index.php">'
+            '<input type="password" name="password"/></form>'
+            '<a href="https://ewble-sl.utar.edu.my/login/logout.php">Logout</a>'
+        )
+        is False
+    )
+    assert (
+        is_login_page_html(
+            '<form action="https://ewble-sl.utar.edu.my/login/index.php">'
+            '<input type="password" name="password"/></form>'
+        )
+        is True
     )

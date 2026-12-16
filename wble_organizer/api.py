@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
@@ -11,13 +12,14 @@ import shutil
 import socket
 import subprocess
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import httpx
 import webview
 
 from wble_organizer.classifier import MAX_COURSE_FOLDER_LEN, clean_course_folder_name, is_academic_course
 from wble_organizer.git_sync import (
+    _validate_branch_name,
     complete_merge_and_push,
     extract_version_to_temp,
     get_active_conflicts,
@@ -27,6 +29,7 @@ from wble_organizer.git_sync import (
     resolve_sync_conflict,
     restore_file_version,
     sync_library,
+    update_index_for_case_rename,
 )
 from wble_organizer.manifest import (
     list_library_files,
@@ -39,8 +42,14 @@ from wble_organizer.manifest import (
     save_manifest,
 )
 from wble_organizer.models import CATEGORIES, Course, FileLockedError, ManifestEntry, SessionExpiredError
-from wble_organizer.paths import atomic_write_bytes, ensure_within_root, sanitize_filename
-from wble_organizer.wble_extractor import WBLE_HOST, extract_course
+from wble_organizer.paths import (
+    atomic_write_bytes,
+    ensure_study_path_within_root,
+    ensure_within_root,
+    is_symlink_or_junction,
+    sanitize_filename,
+)
+from wble_organizer.wble_extractor import WBLE_HOST, _fetch_with_redirect_guard, extract_course
 from wble_organizer.wble_login import (
     WBLE_HOME_URL,
     build_authenticated_client,
@@ -56,6 +65,24 @@ LOCAL_SYNC_STATE_REL_PATH = ".wble-organizer/local/sync_state.json"
 _EDGE_CANDIDATE_PATHS: tuple[str, ...] = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+_SAFE_STARTFILE_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".html",
+        ".htm",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".txt",
+        ".md",
+        ".url",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".zip",
+    }
 )
 
 
@@ -116,13 +143,17 @@ def _find_edge_executable() -> str | None:
 
 def _default_subprocess_opener(cmd: list[str]) -> None:
     if cmd and cmd[0] == "msedge":
+        if len(cmd) < 2:
+            raise ValueError("Missing target file path for Microsoft Edge.")
+        abs_path = Path(cmd[1]).resolve()
         edge_exe = _find_edge_executable()
         if edge_exe:
-            subprocess.Popen([edge_exe, *cmd[1:]], shell=False)
+            subprocess.Popen([edge_exe, "--", abs_path.as_uri()], shell=False)
             return
-        if len(cmd) >= 2 and hasattr(os, "startfile"):
-            os.startfile(cmd[1])  # type: ignore[attr-defined]
+        if abs_path.suffix.lower() in _SAFE_STARTFILE_EXTENSIONS and hasattr(os, "startfile"):
+            os.startfile(str(abs_path))  # type: ignore[attr-defined]
             return
+        raise RuntimeError("Microsoft Edge not found")
     subprocess.Popen(cmd, shell=False)
 
 
@@ -171,8 +202,21 @@ class OrganizerApi:
         self._owns_client = False
         self._window: Any = None
         self._progress_lock = threading.Lock()
+        self._op_lock = threading.Lock()
         self._extract_running = False
         self._extract_progress: list[str] = []
+
+    @contextmanager
+    def _exclusive_operation(self, busy_message: str | None = None) -> Iterator[None]:
+        with self._progress_lock:
+            if self._extract_running:
+                raise RuntimeError(busy_message or "A WBLE extraction is currently running. Please wait.")
+        if not self._op_lock.acquire(blocking=False):
+            raise RuntimeError(busy_message or "Another library operation is currently running. Please wait.")
+        try:
+            yield
+        finally:
+            self._op_lock.release()
 
     def _attach_window(self, window: Any) -> None:
         self._window = window
@@ -255,24 +299,13 @@ class OrganizerApi:
         pending = list(state["pending_restores"])
         pending_set = set(pending)
 
-        updated, moved_keys, deleted_keys = reconcile_workspace(root, entries)
+        updated, moved_keys, deleted_keys = reconcile_workspace(
+            root,
+            entries,
+            preserve_missing_keys=pending_set or None,
+        )
         if pending_set:
             remaining_pending: list[str] = []
-            filtered_deleted: list[str] = []
-            for key in deleted_keys:
-                if key in pending_set and key in entries:
-                    updated[key] = ManifestEntry(
-                        **{
-                            **updated[key].to_dict(),
-                            "deleted": False,
-                            "deleted_at": None,
-                            "updated_at": entries[key].updated_at,
-                        }
-                    )
-                else:
-                    filtered_deleted.append(key)
-            deleted_keys = filtered_deleted
-
             for key in pending:
                 entry = updated.get(key)
                 if entry is not None and not entry.deleted:
@@ -289,13 +322,7 @@ class OrganizerApi:
         raw = str(relative_path or "").strip()
         if not raw or raw == ".":
             raise ValueError(f"Invalid relative file path: {relative_path!r}")
-        target = ensure_within_root(root, Path(raw))
-        if target == root:
-            raise ValueError("Cannot operate on repository root.")
-        rel_parts = target.relative_to(root).parts
-        if any(part in {".git", ".wble-organizer"} for part in rel_parts) or rel_parts == (".gitignore",):
-            raise ValueError(f"Cannot modify internal repository path: {relative_path!r}")
-        return target
+        return ensure_study_path_within_root(root, raw)
 
     def _open_abs_in_edge(self, abs_path: Path) -> None:
         self._opener(["msedge", str(abs_path)])
@@ -346,7 +373,8 @@ class OrganizerApi:
         ahead = 0
         behind = 0
         if has_commits:
-            remote_ref = f"refs/remotes/origin/{cfg.branch}"
+            clean_branch = _validate_branch_name(cfg.branch)
+            remote_ref = f"refs/remotes/origin/{clean_branch}"
             if _run_git_readonly(root, ["rev-parse", "--verify", remote_ref]).returncode == 0:
                 lr = _run_git_readonly(root, ["rev-list", "--left-right", "--count", f"HEAD...{remote_ref}"])
                 if lr.returncode == 0:
@@ -423,7 +451,17 @@ class OrganizerApi:
         if base.lower() not in used_lower:
             used_lower.add(base.lower())
             return base
-        candidate = sanitize_filename(f"{base} ({course_id})", max_len=MAX_COURSE_FOLDER_LEN)
+        suffix = f" ({course_id})"
+        max_base_len = max(1, MAX_COURSE_FOLDER_LEN - len(suffix))
+        trimmed_base = sanitize_filename(base, max_len=max_base_len)
+        candidate = sanitize_filename(f"{trimmed_base}{suffix}", max_len=MAX_COURSE_FOLDER_LEN)
+        counter = 2
+        while candidate.lower() in used_lower:
+            suffix_n = f" ({course_id} {counter})"
+            max_base_n = max(1, MAX_COURSE_FOLDER_LEN - len(suffix_n))
+            trimmed_n = sanitize_filename(base, max_len=max_base_n)
+            candidate = sanitize_filename(f"{trimmed_n}{suffix_n}", max_len=MAX_COURSE_FOLDER_LEN)
+            counter += 1
         used_lower.add(candidate.lower())
         return candidate
 
@@ -491,116 +529,148 @@ class OrganizerApi:
         branch: str = "main",
     ) -> dict[str, Any]:
         """Validate and persist local library configuration and initialize its Git repository."""
-        raw_root = str(library_root or "").strip()
-        if not raw_root:
-            raise ValueError("Library folder path is required.")
-        root = Path(raw_root).expanduser().resolve()
+        with self._exclusive_operation():
+            raw_root = str(library_root or "").strip()
+            if not raw_root:
+                raise ValueError("Library folder path is required.")
+            root = Path(raw_root).expanduser().resolve()
 
-        clean_device = str(device_name or "").strip()
-        if not clean_device:
-            raise ValueError("Device name is required.")
+            clean_device = str(device_name or "").strip()
+            if not clean_device:
+                raise ValueError("Device name is required.")
 
-        clean_remote = str(remote_url or "").strip()
-        clean_branch = str(branch or "main").strip() or "main"
+            clean_remote = str(remote_url or "").strip()
+            clean_branch = str(branch or "main").strip() or "main"
 
-        init_library_repo(root, remote_url=clean_remote or None, branch=clean_branch)
+            init_library_repo(root, remote_url=clean_remote or None, branch=clean_branch)
 
-        cfg = LocalConfig(
-            library_root=str(root),
-            device_name=clean_device,
-            remote_url=clean_remote,
-            branch=clean_branch,
-        )
-        config_encoded = (json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        atomic_write_bytes(root / LOCAL_CONFIG_REL_PATH, config_encoded)
+            cfg = LocalConfig(
+                library_root=str(root),
+                device_name=clean_device,
+                remote_url=clean_remote,
+                branch=clean_branch,
+            )
+            config_encoded = (json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            atomic_write_bytes(root / LOCAL_CONFIG_REL_PATH, config_encoded)
 
-        settings_encoded = (json.dumps({"library_root": str(root)}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        atomic_write_bytes(self._settings_path, settings_encoded)
-        return self.get_state()
+            settings_encoded = (json.dumps({"library_root": str(root)}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            atomic_write_bytes(self._settings_path, settings_encoded)
+            return self.get_state()
 
     def set_course_enabled(self, course_id: str, enabled: bool) -> list[dict[str, Any]]:
         """Enable or disable a WBLE course for incremental extraction."""
-        root, _ = self._require_config()
-        courses = load_courses(root)
-        target_id = str(course_id)
-        found = False
-        for course in courses:
-            if course.course_id == target_id:
-                course.enabled = bool(enabled)
-                found = True
-                break
-        if not found:
-            raise ValueError(f"Unknown course ID: {course_id!r}")
-        save_courses(root, courses)
-        return [c.to_dict() for c in courses]
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            courses = load_courses(root)
+            target_id = str(course_id)
+            found = False
+            for course in courses:
+                if course.course_id == target_id:
+                    course.enabled = bool(enabled)
+                    found = True
+                    break
+            if not found:
+                raise ValueError(f"Unknown course ID: {course_id!r}")
+            save_courses(root, courses)
+            return [c.to_dict() for c in courses]
 
     def rename_course_folder(self, course_id: str, folder_name: str) -> list[dict[str, Any]]:
         """Rename a course's local folder cleanly and update manifest entries if files exist."""
-        root, _ = self._require_config()
-        raw_name = str(folder_name or "").strip()
-        if not raw_name:
-            raise ValueError("Course folder name cannot be empty.")
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            raw_name = str(folder_name or "").strip()
+            if not raw_name:
+                raise ValueError("Course folder name cannot be empty.")
+            if raw_name.lower() in {".git", ".wble-organizer", ".gitignore"}:
+                raise ValueError(f"Reserved folder name: {raw_name!r}")
 
-        clean_name = sanitize_filename(raw_name, max_len=MAX_COURSE_FOLDER_LEN)
-        if clean_name in {".git", ".wble-organizer"}:
-            raise ValueError(f"Reserved folder name: {clean_name!r}")
+            clean_name = sanitize_filename(raw_name, max_len=MAX_COURSE_FOLDER_LEN)
+            if clean_name.lower() in {".git", ".wble-organizer", ".gitignore"}:
+                raise ValueError(f"Reserved folder name: {clean_name!r}")
 
-        courses = load_courses(root)
-        target_id = str(course_id)
-        target_course: Course | None = None
-        for course in courses:
-            if course.course_id == target_id:
-                target_course = course
-                break
-        if target_course is None:
-            raise ValueError(f"Unknown course ID: {course_id!r}")
+            courses = load_courses(root)
+            target_id = str(course_id)
+            target_course: Course | None = None
+            for course in courses:
+                if course.course_id == target_id:
+                    target_course = course
+                    break
+            if target_course is None:
+                raise ValueError(f"Unknown course ID: {course_id!r}")
 
-        for other in courses:
-            if other.course_id != target_id and other.folder_name.lower() == clean_name.lower():
-                raise ValueError(f"Another course already uses folder '{clean_name}'.")
+            for other in courses:
+                if other.course_id != target_id and other.folder_name.lower() == clean_name.lower():
+                    raise ValueError(f"Another course already uses folder '{clean_name}'.")
 
-        old_name = target_course.folder_name
-        if old_name != clean_name:
-            old_dir = ensure_within_root(root, Path(old_name))
-            new_dir = ensure_within_root(root, Path(clean_name))
-            if old_dir.exists():
-                if new_dir.exists():
-                    raise FileExistsError(f"Destination folder already exists: {clean_name}")
-                try:
-                    old_dir.rename(new_dir)
-                except PermissionError as exc:
-                    raise FileLockedError(old_dir) from exc
+            old_name = target_course.folder_name
+            old_dir = ensure_study_path_within_root(root, old_name)
+            new_dir = ensure_study_path_within_root(root, clean_name)
+            exact_new_dir = root / clean_name
 
-            entries = load_manifest(root)
-            old_prefix = f"{old_name}/"
-            ts = _utc_now_iso()
-            manifest_changed = False
-            for entry in entries.values():
-                norm_rel = _normalize_rel_posix(entry.relative_path)
-                if entry.course_id == target_id or norm_rel.startswith(old_prefix):
-                    if norm_rel.startswith(old_prefix):
-                        suffix = norm_rel[len(old_prefix) :]
-                        entry.relative_path = f"{clean_name}/{suffix}"
-                        entry.updated_at = ts
-                        manifest_changed = True
-            if manifest_changed:
-                save_manifest(root, entries)
+            if old_name != clean_name:
+                is_case_only = old_name.lower() == clean_name.lower()
+                if old_dir.exists():
+                    if is_case_only:
+                        tmp_base = f"._renaming_{target_id}_{os.getpid()}"
+                        counter = 0
+                        while (root / (tmp_base if counter == 0 else f"{tmp_base}_{counter}")).exists():
+                            counter += 1
+                        tmp_dir = root / (tmp_base if counter == 0 else f"{tmp_base}_{counter}")
+                        try:
+                            old_dir.rename(tmp_dir)
+                        except PermissionError as exc:
+                            raise FileLockedError(old_dir) from exc
+                        try:
+                            tmp_dir.rename(exact_new_dir)
+                        except PermissionError as exc:
+                            try:
+                                tmp_dir.rename(old_dir)
+                            except OSError:
+                                pass
+                            raise FileLockedError(old_dir) from exc
+                        update_index_for_case_rename(root, old_name, clean_name)
+                    else:
+                        if new_dir.exists():
+                            raise FileExistsError(f"Destination folder already exists: {clean_name}")
+                        try:
+                            old_dir.rename(exact_new_dir)
+                        except PermissionError as exc:
+                            raise FileLockedError(old_dir) from exc
 
-            target_course.folder_name = clean_name
-            save_courses(root, courses)
+                entries = load_manifest(root)
+                old_prefix = f"{old_name}/"
+                ts = _utc_now_iso()
+                manifest_changed = False
+                for entry in entries.values():
+                    norm_rel = _normalize_rel_posix(entry.relative_path)
+                    if entry.course_id == target_id or norm_rel.startswith(old_prefix):
+                        if norm_rel.startswith(old_prefix) or (
+                            is_case_only and norm_rel.lower().startswith(old_prefix.lower())
+                        ):
+                            suffix = norm_rel[len(old_prefix) :]
+                            entry.relative_path = f"{clean_name}/{suffix}"
+                            entry.updated_at = ts
+                            manifest_changed = True
+                if manifest_changed:
+                    save_manifest(root, entries)
 
-        return [c.to_dict() for c in courses]
+                target_course.folder_name = clean_name
+                save_courses(root, courses)
+
+            return [c.to_dict() for c in courses]
 
     def start_wble_sync(self) -> dict[str, Any]:
         """Authenticate with WBLE if needed, refresh course list, and extract enabled courses."""
         root, _ = self._require_config()
-        with self._progress_lock:
-            if self._extract_running:
-                raise RuntimeError("A WBLE extraction is already running.")
-            self._extract_running = True
-            self._extract_progress = ["Checking WBLE session..."]
-
+        if not self._op_lock.acquire(blocking=False):
+            raise RuntimeError("Another library operation or WBLE extraction is already running.")
         try:
+            with self._progress_lock:
+                if self._extract_running:
+                    raise RuntimeError("A WBLE extraction is already running.")
+                self._extract_running = True
+                self._extract_progress = ["Checking WBLE session..."]
+
             client = self._ensure_wble_client()
             if client is None:
                 self._append_progress("WBLE login cancelled.")
@@ -611,8 +681,22 @@ class OrganizerApi:
                 }
 
             self._append_progress("Discovering enrolled WBLE courses...")
-            home_resp = client.get(WBLE_HOME_URL, follow_redirects=True)
-            if "/login/index.php" in home_resp.url.path.lower() or not is_logged_in_html(home_resp.text):
+            try:
+                home_fetch = _fetch_with_redirect_guard(client, WBLE_HOME_URL)
+            except SessionExpiredError:
+                if self._owns_client:
+                    client.close()
+                self._client = None
+                self._owns_client = False
+                raise
+            if home_fetch.external_url is not None or home_fetch.response is None:
+                if self._owns_client:
+                    client.close()
+                self._client = None
+                self._owns_client = False
+                raise SessionExpiredError("WBLE session expired before loading course list.")
+            home_resp = home_fetch.response
+            if not is_logged_in_html(home_resp.text):
                 if self._owns_client:
                     client.close()
                 self._client = None
@@ -673,6 +757,7 @@ class OrganizerApi:
                         entries,
                         on_progress=self._append_progress,
                     )
+                    save_manifest(root, entries)
                     summaries.append(summary)
             except SessionExpiredError:
                 if self._owns_client and self._client is not None:
@@ -716,6 +801,7 @@ class OrganizerApi:
         finally:
             with self._progress_lock:
                 self._extract_running = False
+            self._op_lock.release()
 
     def list_files(
         self,
@@ -725,7 +811,9 @@ class OrganizerApi:
         """List active study files on disk plus deleted/ignored WBLE manifest items."""
         root, _ = self._require_config()
         entries = load_manifest(root)
-        if not (root / ".git" / "MERGE_HEAD").exists():
+        with self._progress_lock:
+            extracting = self._extract_running
+        if not extracting and not (root / ".git" / "MERGE_HEAD").exists():
             updated, _, _, changed = self._reconcile_preserving_restores(root, entries)
             if changed:
                 entries = updated
@@ -797,76 +885,86 @@ class OrganizerApi:
         subfolder: str = "",
     ) -> dict[str, Any]:
         """Move a study file into another category/subfolder and mark sticky user_moved if tracked."""
-        root, _ = self._require_config()
-        self._validate_study_file_path(root, relative_path)
-        entries = load_manifest(root)
-        new_rel = move_library_file(root, relative_path, new_category, entries, subfolder=subfolder)
-        return {
-            "ok": True,
-            "old_path": _normalize_rel_posix(relative_path),
-            "new_path": new_rel,
-        }
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            self._validate_study_file_path(root, relative_path)
+            entries = load_manifest(root)
+            new_rel = move_library_file(root, relative_path, new_category, entries, subfolder=subfolder)
+            return {
+                "ok": True,
+                "old_path": _normalize_rel_posix(relative_path),
+                "new_path": new_rel,
+            }
 
     def delete_file(self, relative_path: str) -> dict[str, Any]:
         """Delete a file from disk and mark a sticky deleted tombstone if WBLE-tracked."""
-        root, _ = self._require_config()
-        target = self._validate_study_file_path(root, relative_path)
-        if not target.exists() or not target.is_file():
-            raise FileNotFoundError(f"File not found: {relative_path}")
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            raw = str(relative_path or "").strip()
+            target = self._validate_study_file_path(root, raw)
+            raw_path = Path(raw)
+            if not raw_path.is_absolute() and not raw_path.drive and not raw_path.root:
+                cur = root
+                for seg in raw_path.parts:
+                    if seg in {"", "."}:
+                        continue
+                    cur = cur / seg
+                    if is_symlink_or_junction(cur):
+                        raise ValueError(f"Refusing to delete symlink or junction: {relative_path!r}")
+            elif is_symlink_or_junction(raw_path):
+                raise ValueError(f"Refusing to delete symlink or junction: {relative_path!r}")
 
-        rel_posix = target.relative_to(root).as_posix()
-        try:
-            target.unlink()
-        except PermissionError as exc:
-            raise FileLockedError(target) from exc
+            if not target.exists() or not target.is_file():
+                raise FileNotFoundError(f"File not found: {relative_path}")
 
-        entries = load_manifest(root)
-        ts = _utc_now_iso()
-        matched_key: str | None = None
-        for key, entry in entries.items():
-            if not entry.deleted and _normalize_rel_posix(entry.relative_path) == rel_posix:
-                entry.deleted = True
-                entry.deleted_at = ts
-                entry.updated_at = ts
-                entry.updated_badge = False
-                matched_key = key
-        if matched_key is not None:
-            save_manifest(root, entries)
+            rel_posix = target.relative_to(root).as_posix()
+            try:
+                target.unlink()
+            except PermissionError as exc:
+                raise FileLockedError(target) from exc
 
-        return {
-            "ok": True,
-            "relative_path": rel_posix,
-            "wble_tracked": matched_key is not None,
-            "manifest_key": matched_key,
-        }
+            entries = load_manifest(root)
+            ts = _utc_now_iso()
+            matched_key: str | None = None
+            for key, entry in entries.items():
+                if not entry.deleted and _normalize_rel_posix(entry.relative_path) == rel_posix:
+                    entry.deleted = True
+                    entry.deleted_at = ts
+                    entry.updated_at = ts
+                    entry.updated_badge = False
+                    matched_key = key
+            if matched_key is not None:
+                save_manifest(root, entries)
+
+            return {
+                "ok": True,
+                "relative_path": rel_posix,
+                "wble_tracked": matched_key is not None,
+                "manifest_key": matched_key,
+            }
 
     def restore_ignored_item(self, manifest_key: str) -> dict[str, Any]:
         """Clear a sticky deleted tombstone so the item can be re-downloaded on next WBLE sync."""
-        root, _ = self._require_config()
-        entries = load_manifest(root)
-        if manifest_key not in entries:
-            raise ValueError(f"Unknown manifest key: {manifest_key!r}")
-        entry = restore_deleted_entry(entries, manifest_key)
-        save_manifest(root, entries)
-        state = self._read_sync_state(root)
-        self._write_sync_state(root, pending_restores=[*state["pending_restores"], manifest_key])
-        return {
-            "ok": True,
-            "manifest_key": manifest_key,
-            "entry": entry.to_dict(),
-            "message": f"Restored '{entry.title}'. Click Sync from WBLE to re-download it.",
-        }
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            entries = load_manifest(root)
+            if manifest_key not in entries:
+                raise ValueError(f"Unknown manifest key: {manifest_key!r}")
+            entry = restore_deleted_entry(entries, manifest_key)
+            save_manifest(root, entries)
+            state = self._read_sync_state(root)
+            self._write_sync_state(root, pending_restores=[*state["pending_restores"], manifest_key])
+            return {
+                "ok": True,
+                "manifest_key": manifest_key,
+                "entry": entry.to_dict(),
+                "message": f"Restored '{entry.title}'. Click Sync from WBLE to re-download it.",
+            }
 
     def open_in_edge(self, relative_path: str) -> dict[str, Any]:
         """Open a validated study file inside Microsoft Edge (or OS default fallback)."""
         root, _ = self._require_config()
-        raw = str(relative_path or "").strip()
-        if not raw or raw == ".":
-            raise ValueError(f"Invalid file path: {relative_path!r}")
-        target = ensure_within_root(root, Path(raw))
-        rel_parts = target.relative_to(root).parts
-        if target == root or ".git" in rel_parts:
-            raise ValueError(f"Cannot open internal Git path: {relative_path!r}")
+        target = self._validate_study_file_path(root, relative_path)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {relative_path}")
         self._open_abs_in_edge(target)
@@ -879,10 +977,7 @@ class OrganizerApi:
         if not raw or raw == ".":
             self._open_abs_in_explorer(root)
             return {"ok": True, "path": str(root)}
-        target = ensure_within_root(root, Path(raw))
-        rel_parts = target.relative_to(root).parts
-        if ".git" in rel_parts:
-            raise ValueError(f"Cannot open internal Git path: {relative_path!r}")
+        target = ensure_study_path_within_root(root, raw)
         if not target.exists():
             raise FileNotFoundError(f"Path not found: {relative_path}")
         self._open_abs_in_explorer(target)
@@ -890,25 +985,26 @@ class OrganizerApi:
 
     def sync_now(self) -> dict[str, Any]:
         """Commit local study changes under the 95 MB guard and sync with the Git remote."""
-        root, cfg = self._require_config()
-        if not (root / ".git").exists():
-            init_library_repo(root, remote_url=cfg.remote_url or None, branch=cfg.branch)
-        try:
-            result = sync_library(root, device_name=cfg.device_name, branch=cfg.branch)
-        except FileLockedError as exc:
-            return {
-                "committed": False,
-                "pushed": False,
-                "offline": False,
-                "auto_merged_pdfs": [],
-                "conflicts": [c.to_dict() for c in get_active_conflicts(root)],
-                "oversized_warnings": [],
-                "locked_file": str(exc.path),
-                "message": f"File is open or locked (close it in Edge and retry): {exc.path}",
-            }
-        data = result.to_dict()
-        data["locked_file"] = None
-        return data
+        with self._exclusive_operation():
+            root, cfg = self._require_config()
+            if not (root / ".git").exists():
+                init_library_repo(root, remote_url=cfg.remote_url or None, branch=cfg.branch)
+            try:
+                result = sync_library(root, device_name=cfg.device_name, branch=cfg.branch)
+            except FileLockedError as exc:
+                return {
+                    "committed": False,
+                    "pushed": False,
+                    "offline": False,
+                    "auto_merged_pdfs": [],
+                    "conflicts": [c.to_dict() for c in get_active_conflicts(root)],
+                    "oversized_warnings": [],
+                    "locked_file": str(exc.path),
+                    "message": f"File is open or locked (close it in Edge and retry): {exc.path}",
+                }
+            data = result.to_dict()
+            data["locked_file"] = None
+            return data
 
     def get_history(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent Git sync/extract commits with changed relative file paths."""
@@ -939,26 +1035,27 @@ class OrganizerApi:
 
     def restore_history_file(self, commit_sha: str, relative_path: str) -> dict[str, Any]:
         """Restore a historical file version cleanly as a new Git commit."""
-        root, cfg = self._require_config()
-        self._validate_study_file_path(root, relative_path)
-        try:
-            new_sha = restore_file_version(
-                root,
-                commit_sha,
-                relative_path,
-                device_name=cfg.device_name,
-            )
-        except FileLockedError as exc:
+        with self._exclusive_operation():
+            root, cfg = self._require_config()
+            self._validate_study_file_path(root, relative_path)
+            try:
+                new_sha = restore_file_version(
+                    root,
+                    commit_sha,
+                    relative_path,
+                    device_name=cfg.device_name,
+                )
+            except FileLockedError as exc:
+                return {
+                    "ok": False,
+                    "locked_file": str(exc.path),
+                    "message": f"Cannot restore while file is open in Edge: {exc.path}",
+                }
             return {
-                "ok": False,
-                "locked_file": str(exc.path),
-                "message": f"Cannot restore while file is open in Edge: {exc.path}",
+                "ok": True,
+                "commit_sha": new_sha,
+                "relative_path": _normalize_rel_posix(relative_path),
             }
-        return {
-            "ok": True,
-            "commit_sha": new_sha,
-            "relative_path": _normalize_rel_posix(relative_path),
-        }
 
     def preview_merged_pdf(
         self,
@@ -990,28 +1087,30 @@ class OrganizerApi:
         resolutions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Resolve one active conflict using `local`, `remote`, `both`, or `merge`."""
-        root, _ = self._require_config()
-        self._validate_study_file_path(root, conflict_path)
-        try:
-            resolve_sync_conflict(root, conflict_path, choice, pdf_resolutions=resolutions)
-        except FileLockedError as exc:
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            self._validate_study_file_path(root, conflict_path)
+            try:
+                resolve_sync_conflict(root, conflict_path, choice, pdf_resolutions=resolutions)
+            except FileLockedError as exc:
+                return {
+                    "ok": False,
+                    "locked_file": str(exc.path),
+                    "message": f"Cannot apply resolution while file is open in Edge: {exc.path}",
+                }
+            remaining = get_active_conflicts(root)
             return {
-                "ok": False,
-                "locked_file": str(exc.path),
-                "message": f"Cannot apply resolution while file is open in Edge: {exc.path}",
+                "ok": True,
+                "conflict_path": _normalize_rel_posix(conflict_path),
+                "remaining_conflicts": [c.to_dict() for c in remaining],
+                "remaining_count": len(remaining),
             }
-        remaining = get_active_conflicts(root)
-        return {
-            "ok": True,
-            "conflict_path": _normalize_rel_posix(conflict_path),
-            "remaining_conflicts": [c.to_dict() for c in remaining],
-            "remaining_count": len(remaining),
-        }
 
     def complete_merge(self) -> dict[str, Any]:
         """Commit resolved merge conflicts and push to the configured remote branch."""
-        root, cfg = self._require_config()
-        result = complete_merge_and_push(root, device_name=cfg.device_name, branch=cfg.branch)
-        data = result.to_dict()
-        data["locked_file"] = None
-        return data
+        with self._exclusive_operation():
+            root, cfg = self._require_config()
+            result = complete_merge_and_push(root, device_name=cfg.device_name, branch=cfg.branch)
+            data = result.to_dict()
+            data["locked_file"] = None
+            return data

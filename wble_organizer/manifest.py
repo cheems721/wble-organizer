@@ -10,7 +10,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from wble_organizer.models import CATEGORIES, Course, FileLockedError, LibraryFile, ManifestEntry
-from wble_organizer.paths import atomic_write_bytes, ensure_within_root, sha256_file
+from wble_organizer.paths import (
+    atomic_write_bytes,
+    ensure_study_path_within_root,
+    is_symlink_or_junction,
+    sha256_file,
+    validate_windows_segment,
+)
 
 MANIFEST_REL_PATH = ".wble-organizer/manifest.json"
 COURSES_REL_PATH = ".wble-organizer/courses.json"
@@ -29,9 +35,10 @@ def _normalize_rel_path(rel_path: str | Path) -> str:
 
 
 def _is_ignored_rel_path(parts: tuple[str, ...]) -> bool:
-    if any(part in _IGNORED_DIRS for part in parts):
+    lower_parts = tuple(part.lower() for part in parts)
+    if any(part in _IGNORED_DIRS for part in lower_parts):
         return True
-    if len(parts) == 1 and parts[0].lower() in _IGNORED_ROOT_NAMES:
+    if len(lower_parts) == 1 and lower_parts[0] in _IGNORED_ROOT_NAMES:
         return True
     name = parts[-1]
     lower_name = name.lower()
@@ -44,11 +51,19 @@ def _scan_library_files(library_root: Path) -> dict[str, Path]:
         return {}
 
     found: dict[str, Path] = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dir_path = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.lower() in _IGNORED_DIRS or is_symlink_or_junction(dir_path / d):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
         for filename in sorted(filenames):
             full_path = dir_path / filename
+            if is_symlink_or_junction(full_path):
+                continue
             rel_posix = full_path.relative_to(root).as_posix()
             parts = tuple(rel_posix.split("/"))
             if _is_ignored_rel_path(parts):
@@ -150,6 +165,7 @@ def reconcile_workspace(
     library_root: Path,
     entries: dict[str, ManifestEntry],
     now_iso: str | None = None,
+    preserve_missing_keys: set[str] | None = None,
 ) -> tuple[dict[str, ManifestEntry], list[str], list[str]]:
     """Reconcile manifest entries against on-disk files to detect Explorer moves and deletions."""
     ts = now_iso or _utc_now_iso()
@@ -225,8 +241,11 @@ def reconcile_workspace(
             truly_missing.append(key)
 
     # Pass 3: mark remaining missing files with sticky deleted tombstones
+    preserve = preserve_missing_keys or set()
     deleted_keys: list[str] = []
     for key in truly_missing:
+        if key in preserve:
+            continue
         entry = updated[key]
         updated[key] = _clone_entry(entry, deleted=True, deleted_at=ts, updated_at=ts)
         deleted_keys.append(key)
@@ -243,7 +262,19 @@ def move_library_file(
 ) -> str:
     """Move a library file to a category (and optional subfolder) safely within `library_root`."""
     root = Path(library_root).resolve()
-    src = ensure_within_root(root, Path(relative_path))
+    src = ensure_study_path_within_root(root, relative_path)
+    raw_path = Path(relative_path)
+    if not raw_path.is_absolute() and not raw_path.drive and not raw_path.root:
+        cur = root
+        for seg in raw_path.parts:
+            if seg in {"", "."}:
+                continue
+            cur = cur / seg
+            if is_symlink_or_junction(cur):
+                raise ValueError(f"Refusing to move symlink or junction path: {relative_path!r}")
+    elif is_symlink_or_junction(raw_path):
+        raise ValueError(f"Refusing to move symlink or junction path: {relative_path!r}")
+
     if not src.exists() or not src.is_file():
         raise FileNotFoundError(f"Source file not found: {src}")
 
@@ -253,21 +284,21 @@ def move_library_file(
         raise ValueError(f"File must be inside a course folder: {relative_path!r}")
     course_folder = src_parts[0]
 
-    clean_category = new_category.strip()
-    if not clean_category or clean_category in {".", ".."} or "/" in clean_category or "\\" in clean_category:
+    raw_cat = new_category.strip()
+    if not raw_cat or "/" in raw_cat or "\\" in raw_cat:
         raise ValueError(f"Invalid category name: {new_category!r}")
+    clean_category = validate_windows_segment(raw_cat, "category")
 
     clean_subfolder = subfolder.replace("\\", "/").strip("/")
     sub_parts: list[str] = []
     if clean_subfolder:
         for seg in clean_subfolder.split("/"):
-            if not seg or seg in {".", ".."}:
-                raise ValueError(f"Invalid subfolder segment in {subfolder!r}")
-            sub_parts.append(seg)
+            sub_parts.append(validate_windows_segment(seg, "subfolder"))
 
     target_rel_path = Path(course_folder, clean_category, *sub_parts, src.name)
-    target = ensure_within_root(root, target_rel_path)
-    if not target.is_relative_to(root / course_folder):
+    target = ensure_study_path_within_root(root, target_rel_path)
+    course_root = (root / course_folder).resolve()
+    if not target.is_relative_to(course_root):
         raise ValueError(f"Target path escapes course folder: {target_rel_path!r}")
 
     new_rel = target.relative_to(root).as_posix()

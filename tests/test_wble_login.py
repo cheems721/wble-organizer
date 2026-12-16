@@ -48,9 +48,9 @@ def test_cookies_from_webview_filters_to_utar_domains() -> None:
     assert result == {
         "MoodleSession": "sess-secret-1",
         "MOODLEID_": "id-secret-2",
-        "HOSTONLY": "host-secret-3",
         "UPPERCASE": "upper-secret-4",
     }
+    assert "HOSTONLY" not in result
     assert cookies_from_webview([]) == {}
 
 
@@ -136,7 +136,7 @@ def test_check_session_alive_redirected_to_login_page() -> None:
         assert check_session_alive(client) is False
     finally:
         client.close()
-    assert visited == ["/", "/login/index.php"]
+    assert visited == ["/"]
 
 
 def test_check_session_alive_login_form_or_error_status() -> None:
@@ -392,3 +392,139 @@ def test_open_child_wble_login_window_uses_existing_loop_and_handles_close(
     )
     assert cancelled is False
     assert len(captured) == 1
+
+
+def test_https_only_secure_cookies_and_redirect_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_http_cookies: list[str] = []
+    seen_https_cookies: list[str] = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.scheme == "http":
+            seen_http_cookies.append(request.headers.get("cookie", ""))
+            return httpx.Response(200, text="insecure")
+        seen_https_cookies.append(request.headers.get("cookie", ""))
+        return httpx.Response(302, headers={"Location": "https://ewble-sl.utar.edu.my/next"})
+
+    client = build_authenticated_client(
+        cookies={"MoodleSession": "secret-tok"},
+        user_agent="TestUA/1.0",
+        transport=httpx.MockTransport(transport_handler),
+    )
+    try:
+        assert client.follow_redirects is False
+        client.get("http://ewble-sl.utar.edu.my/")
+        resp = client.get("https://ewble-sl.utar.edu.my/")
+        assert resp.status_code == 302
+    finally:
+        client.close()
+
+    assert seen_http_cookies == [""]
+    assert "MoodleSession=secret-tok" in seen_https_cookies[0]
+
+    # check_session_alive allows up to 3 same-host HTTPS redirects, rejects 4th, non-HTTPS, and external
+    def three_hops(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"Location": "/hop1"})
+        if request.url.path == "/hop1":
+            return httpx.Response(302, headers={"Location": "/hop2"})
+        if request.url.path == "/hop2":
+            return httpx.Response(302, headers={"Location": "/hop3"})
+        return httpx.Response(200, text='<a href="https://ewble-sl.utar.edu.my/login/logout.php">Logout</a>')
+
+    c_ok = build_authenticated_client({"MoodleSession": "s"}, "UA", transport=httpx.MockTransport(three_hops))
+    assert check_session_alive(c_ok) is True
+    c_ok.close()
+
+    def four_hops(request: httpx.Request) -> httpx.Response:
+        idx = int(request.url.path.lstrip("/hop") or "0")
+        return httpx.Response(302, headers={"Location": f"/hop{idx + 1}"})
+
+    c_too_many = build_authenticated_client({"MoodleSession": "s"}, "UA", transport=httpx.MockTransport(four_hops))
+    assert check_session_alive(c_too_many) is False
+    c_too_many.close()
+
+    for bad_target in ("http://ewble-sl.utar.edu.my/home", "https://evil.example.com/"):
+        c_bad = build_authenticated_client(
+            {"MoodleSession": "s"},
+            "UA",
+            transport=httpx.MockTransport(lambda _r, tgt=bad_target: httpx.Response(302, headers={"Location": tgt})),
+        )
+        assert check_session_alive(c_bad) is False
+        c_bad.close()
+
+    # js_fetch_resource_bytes requires HTTPS and verifies origin in JS + Python
+    class OffOriginWindow:
+        def __init__(self) -> None:
+            self.scripts: list[str] = []
+
+        def evaluate_js(self, script: str, callback=None):
+            self.scripts.append(script)
+            res = {"ok": False, "url": "https://evil.example.com/steal", "error": "Refusing cross-origin redirect"}
+            if callback is not None:
+                callback(res)
+                return "true"
+            return res
+
+    off_win = OffOriginWindow()
+    with pytest.raises(ValueError, match="https://"):
+        js_fetch_resource_bytes(off_win, "http://ewble-sl.utar.edu.my/file.php/1/a.pdf")
+    with pytest.raises(ValueError, match="outside"):
+        js_fetch_resource_bytes(off_win, "https://ewble-sl.utar.edu.my/file.php/1/a.pdf")
+    assert "new URL(finalUrl).origin" in off_win.scripts[0]
+
+    # _poll_until_authenticated ignores http:// WBLE URL and only completes on https://
+    class FakeEvent:
+        def __init__(self, initially_set: bool = False) -> None:
+            self._ev = threading.Event()
+            if initially_set:
+                self._ev.set()
+            self._handlers: list = []
+
+        def set(self) -> None:
+            self._ev.set()
+            for handler in list(self._handlers):
+                handler()
+
+        def is_set(self) -> bool:
+            return self._ev.is_set()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            return self._ev.wait(timeout)
+
+        def __iadd__(self, handler):
+            self._handlers.append(handler)
+            return self
+
+    class HttpThenHttpsWindow:
+        def __init__(self) -> None:
+            self.events = SimpleNamespace(loaded=FakeEvent(True), closed=FakeEvent(False))
+            self.calls = 0
+
+        def get_current_url(self) -> str:
+            self.calls += 1
+            return "http://ewble-sl.utar.edu.my/" if self.calls == 1 else "https://ewble-sl.utar.edu.my/"
+
+        def evaluate_js(self, script: str, callback=None):
+            if "navigator.userAgent" in script:
+                return "TestEdge/1.0"
+            return True
+
+        def get_cookies(self) -> list[SimpleCookie]:
+            return [_make_cookie("MoodleSession", "https-only", domain="ewble-sl.utar.edu.my")]
+
+        def destroy(self) -> None:
+            self.events.closed.set()
+
+    fake_win = HttpThenHttpsWindow()
+    monkeypatch.setattr(
+        "wble_organizer.wble_login.webview",
+        SimpleNamespace(create_window=lambda *_a, **_kw: fake_win),
+    )
+    captured_auth: list[tuple[dict[str, str], str]] = []
+    ok = open_child_wble_login_window(
+        on_authenticated=lambda cookies, ua: captured_auth.append((cookies, ua)),
+        poll_interval_seconds=0.01,
+    )
+    assert ok is True
+    assert fake_win.calls >= 2
+    assert captured_auth == [({"MoodleSession": "https-only"}, "TestEdge/1.0")]

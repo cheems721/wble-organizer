@@ -1264,6 +1264,13 @@
     }
   }
 
+  window.addEventListener("dragover", function (e) {
+    e.preventDefault();
+  });
+  window.addEventListener("drop", function (e) {
+    e.preventDefault();
+  });
+
   if (window.pywebview && window.pywebview.api) {
     initApp();
   } else {

@@ -20,10 +20,13 @@ from wble_organizer.models import (
 )
 from wble_organizer.paths import (
     atomic_write_bytes,
+    clamp_filename_for_root,
     disambiguate_path,
+    ensure_study_path_within_root,
     ensure_within_root,
     sanitize_filename,
     sha256_file,
+    validate_windows_segment,
 )
 
 
@@ -193,3 +196,49 @@ def test_models_round_trip_serialization():
     err = FileLockedError(Path("locked.pdf"))
     assert err.path == Path("locked.pdf")
     assert isinstance(SessionExpiredError("expired"), Exception)
+
+
+def test_ensure_within_root_and_study_path_guards(tmp_path: Path):
+    # Drive-relative and rooted-relative paths must be rejected
+    for bad in ("C:escape.pdf", "d:sub/escape.pdf", "\\escape.pdf", "/escape.pdf"):
+        with pytest.raises(ValueError):
+            ensure_within_root(tmp_path, Path(bad))
+
+    # Study path guard blocks root, internal dirs, and .gitignore case-insensitively
+    ok = ensure_study_path_within_root(tmp_path, "UECM1723/Lecture/Notes.pdf")
+    assert ok == (tmp_path / "UECM1723" / "Lecture" / "Notes.pdf").resolve()
+
+    for blocked in (
+        "",
+        "   ",
+        ".",
+        tmp_path,
+        ".git",
+        ".GIT/config",
+        ".wble-organizer/manifest.json",
+        "UECM1723/.WBLE-ORGANIZER/secret",
+        ".gitignore",
+        ".GITIGNORE",
+    ):
+        with pytest.raises(ValueError):
+            ensure_study_path_within_root(tmp_path, blocked)
+
+
+def test_clamp_filename_for_root_and_validate_windows_segment(tmp_path: Path):
+    parent = tmp_path / "UECM1723" / "Lecture"
+    parent.mkdir(parents=True)
+    long_name = ("A" * 200) + ".pdf"
+    max_total = len(str(parent.resolve())) + 1 + 30
+    clamped = clamp_filename_for_root(tmp_path, parent, long_name, max_total_len=max_total)
+    assert len(str(parent.resolve())) + 1 + len(clamped) <= max_total
+    assert clamped.endswith(".pdf")
+
+    assert clamp_filename_for_root(tmp_path, parent, "Short.pdf", max_total_len=max_total) == "Short.pdf"
+
+    with pytest.raises(ValueError):
+        clamp_filename_for_root(tmp_path, parent, "a.pdf", max_total_len=len(str(parent.resolve())) + 1)
+
+    assert validate_windows_segment("Week 1") == "Week 1"
+    for bad_seg in ("", ".", "..", "CON", "nul.txt", "COM1", "bad:name", "dot.", ".git", ".WBLE-ORGANIZER"):
+        with pytest.raises(ValueError):
+            validate_windows_segment(bad_seg)

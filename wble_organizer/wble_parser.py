@@ -65,6 +65,20 @@ def is_logged_in_html(html: str) -> bool:
     return soup.select_one('a[href*="logout.php"]') is not None
 
 
+def is_login_page_html(html: str) -> bool:
+    """Return True when HTML contains a Moodle login form (`login/index.php`) without a `logout.php` link."""
+    if not html or not html.strip():
+        return False
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.select_one('a[href*="logout.php"]') is not None:
+        return False
+    for form in soup.select("form"):
+        action = str(form.get("action") or "").lower()
+        if "login/index.php" in action or form.get("id") == "login":
+            return True
+    return False
+
+
 def _collect_course_links(links: list[Tag], base_url: str) -> list[tuple[str, str]]:
     courses: list[tuple[str, str]] = []
     seen_ids: set[str] = set()

@@ -244,3 +244,66 @@ def test_merge_manifests_lww_and_delete_vs_edit_safety() -> None:
     assert set(merged2.keys()) == {"1::", "2::", "3::"}
     assert merged2["1::"].category == "Lecture"
     assert merged2["1::"].relative_path == "C/Lecture/A.pdf"
+
+
+def test_reconcile_preserve_missing_keys_and_symlink_junction_and_move_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. preserve_missing_keys prevents re-tombstoning pending restores
+    kept = tmp_path / "UECM1723" / "Lecture" / "Restored.pdf"
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_bytes(b"restored")
+    gone = tmp_path / "UECM1723" / "Lecture" / "Deleted.pdf"
+    gone.write_bytes(b"gone")
+    entries = {
+        "1::": _entry("1", "UECM1723/Lecture/Restored.pdf", sha256_file(kept)),
+        "2::": _entry("2", "UECM1723/Lecture/Deleted.pdf", sha256_file(gone)),
+    }
+    kept.unlink()
+    gone.unlink()
+
+    updated, moved, deleted = reconcile_workspace(
+        tmp_path,
+        entries,
+        now_iso="2026-12-16T05:00:00Z",
+        preserve_missing_keys={"1::"},
+    )
+    assert moved == []
+    assert deleted == ["2::"]
+    assert updated["1::"].deleted is False
+    assert updated["2::"].deleted is True
+
+    # 2. Case-insensitive internal dirs & junction/symlink pruning in _scan_library_files
+    real_file = tmp_path / "UECM1723" / "Lecture" / "Valid.pdf"
+    real_file.write_bytes(b"ok")
+    (tmp_path / ".GIT").mkdir(exist_ok=True)
+    (tmp_path / ".GIT" / "HEAD").write_text("ref", encoding="utf-8")
+    (tmp_path / ".GITIGNORE").write_text("*.tmp\n", encoding="utf-8")
+    junction_dir = tmp_path / "UECM1723" / "JunctionDir"
+    junction_dir.mkdir(exist_ok=True)
+    (junction_dir / "Secret.pdf").write_bytes(b"secret")
+
+    import wble_organizer.paths as paths_mod
+
+    orig_is_junction = paths_mod._IS_JUNCTION
+    monkeypatch.setattr(paths_mod, "_IS_JUNCTION", lambda p: Path(p).name == "JunctionDir" or orig_is_junction(p))
+    listed = {f.relative_path for f in list_library_files(tmp_path, {})}
+    assert "UECM1723/Lecture/Valid.pdf" in listed
+    assert ".GIT/HEAD" not in listed
+    assert ".GITIGNORE" not in listed
+    assert "UECM1723/JunctionDir/Secret.pdf" not in listed
+    monkeypatch.setattr(paths_mod, "_IS_JUNCTION", orig_is_junction)
+
+    # 3. move_library_file rejects Windows illegal chars, reserved names, and internal dirs
+    for bad_cat, bad_sub in (
+        ("CON", ""),
+        ("bad:cat", ""),
+        (".git", ""),
+        ("Lecture", "NUL"),
+        ("Lecture", "Week<1>"),
+        ("Lecture", ".wble-organizer"),
+        ("Lecture", "trail."),
+    ):
+        with pytest.raises(ValueError):
+            move_library_file(tmp_path, "UECM1723/Lecture/Valid.pdf", bad_cat, {}, subfolder=bad_sub)

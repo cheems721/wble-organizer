@@ -17,12 +17,33 @@ import httpx
 
 from wble_organizer.classifier import classify_resource, is_updated_sibling
 from wble_organizer.models import Course, ExtractSummary, ManifestEntry, SessionExpiredError, WbleResource
-from wble_organizer.paths import atomic_write_bytes, disambiguate_path, ensure_within_root, sanitize_filename, sha256_file
-from wble_organizer.wble_parser import is_logged_in_html, parse_course_page
+from wble_organizer.paths import (
+    atomic_write_bytes,
+    clamp_filename_for_root,
+    ensure_study_path_within_root,
+    ensure_within_root,
+    is_symlink_or_junction,
+    sanitize_filename,
+    sha256_file,
+)
+from wble_organizer.wble_parser import is_logged_in_html, is_login_page_html, parse_course_page
 
 WBLE_HOST = "ewble-sl.utar.edu.my"
 _MAX_REDIRECT_HOPS = 5
 _HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_ALLOWED_URI_SCHEMES = frozenset({"http", "https"})
+_SAFE_HTML_URL_SCHEMES = frozenset({"http", "https", "mailto"})
+_ACTIVE_HTML_TAGS = (
+    "script, noscript, iframe, frame, frameset, object, embed, applet, "
+    "base, meta, link, form, svg, math"
+)
+_HTML_URL_ATTRS = frozenset({"href", "src", "action", "formaction"})
+_HTML_SCHEME_WS_RE = re.compile(r"[\x00-\x20]+")
+_HTML_CSP_META = (
+    '<meta http-equiv="Content-Security-Policy" '
+    "content=\"default-src 'none'; style-src 'unsafe-inline'; "
+    "img-src https: data:; base-uri 'none'; form-action 'none';\">"
+)
 
 _MIME_EXT_OVERRIDES: dict[str, str] = {
     "application/pdf": ".pdf",
@@ -93,7 +114,7 @@ def _conditional_headers_for(
 ) -> dict[str, str]:
     if entry is None or entry.deleted or entry.source_url != target_url:
         return {}
-    local_path = ensure_within_root(library_root, Path(entry.relative_path))
+    local_path = ensure_study_path_within_root(library_root, entry.relative_path)
     if not local_path.exists():
         return {}
     headers: dict[str, str] = {}
@@ -104,15 +125,30 @@ def _conditional_headers_for(
     return headers
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ch in value for ch in ("\r", "\n", "\x00")) or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _check_wble_url_boundary(url: str) -> str | None:
-    """Raise SessionExpiredError on Moodle login URLs; return external URL if outside WBLE_HOST."""
+    """Validate URL scheme/control chars, raise SessionExpiredError on login URLs, or return external URL."""
+    if _has_control_chars(url):
+        raise ValueError(f"Unsafe control characters in URL: {url!r}")
     parsed = urlparse(url)
     if "/login/index.php" in parsed.path.lower():
-        raise SessionExpiredError("WBLE session expired (redirected to login page).")
+        if parsed.scheme.lower() in _ALLOWED_URI_SCHEMES:
+            raise SessionExpiredError("WBLE session expired (redirected to login page).")
+        raise ValueError(f"Unsupported URL scheme: {url!r}")
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_URI_SCHEMES:
+        raise ValueError(f"Unsupported URL scheme: {url!r}")
     host = (parsed.hostname or "").lower()
-    if host and host != WBLE_HOST.lower():
-        return url
-    return None
+    if not host:
+        raise ValueError(f"URL missing host: {url!r}")
+    if host == WBLE_HOST.lower():
+        if scheme != "https":
+            raise ValueError(f"Refusing insecure non-HTTPS WBLE URL: {url!r}")
+        return None
+    return url
 
 
 def _fetch_with_redirect_guard(
@@ -252,7 +288,7 @@ def _extract_embedded_urls(html: str, base_url: str) -> list[str]:
 
 def _clean_html_body(html: str, title: str) -> bytes:
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.select("script, noscript"):
+    for tag in soup.select(_ACTIVE_HTML_TAGS):
         tag.decompose()
 
     container = soup.select_one(".generalbox") or soup.select_one("#content") or soup.body or soup
@@ -262,12 +298,27 @@ def _clean_html_body(html: str, title: str) -> bytes:
         for logout_link in container.select('a[href*="logout.php"]'):
             logout_link.decompose()
 
+    for tag in list(container.find_all(True)):
+        for attr_name in list(tag.attrs.keys()):
+            lower_attr = attr_name.lower()
+            if lower_attr.startswith("on"):
+                del tag.attrs[attr_name]
+                continue
+            if lower_attr in _HTML_URL_ATTRS:
+                raw_val = tag.attrs[attr_name]
+                val_str = " ".join(raw_val) if isinstance(raw_val, list) else str(raw_val)
+                scheme_check = _HTML_SCHEME_WS_RE.sub("", val_str)
+                scheme = urlparse(scheme_check).scheme.lower()
+                if scheme and scheme not in _SAFE_HTML_URL_SCHEMES:
+                    del tag.attrs[attr_name]
+
     inner_html = container.decode_contents() if hasattr(container, "decode_contents") else str(container)
     doc = (
         "<!DOCTYPE html>\n"
         "<html>\n"
         "<head>\n"
         '  <meta charset="utf-8">\n'
+        f"  {_HTML_CSP_META}\n"
         f"  <title>{escape(title or 'WBLE Resource')}</title>\n"
         "</head>\n"
         "<body>\n"
@@ -279,8 +330,33 @@ def _clean_html_body(html: str, title: str) -> bytes:
 
 
 def _build_shortcut_payload(target_url: str) -> tuple[bytes, str]:
+    if _has_control_chars(target_url):
+        raise ValueError(f"Unsafe control characters in shortcut URL: {target_url!r}")
+    parsed = urlparse(target_url)
+    if parsed.scheme.lower() not in _ALLOWED_URI_SCHEMES or not parsed.hostname:
+        raise ValueError(f"Unsupported shortcut URL scheme: {target_url!r}")
     content = f"[InternetShortcut]\nURL={target_url}\n".encode("utf-8")
     return content, ".url"
+
+
+def _clamp_with_suffix(
+    library_root: Path,
+    parent_dir: Path,
+    stem: str,
+    tag: str,
+    ext: str,
+    max_total_len: int = 235,
+) -> str:
+    candidate = f"{stem}{tag}{ext}"
+    resolved_parent = ensure_within_root(library_root, parent_dir)
+    allowed_len = max_total_len - (len(str(resolved_parent)) + 1)
+    if len(candidate) <= allowed_len:
+        return candidate
+    reserved = len(tag) + len(ext)
+    if allowed_len <= reserved:
+        return clamp_filename_for_root(library_root, resolved_parent, candidate, max_total_len=max_total_len)
+    trimmed_stem = stem[: allowed_len - reserved].rstrip(" .") or "unnamed"[: max(1, allowed_len - reserved)]
+    return f"{trimmed_stem}{tag}{ext}"
 
 
 def _resolve_new_target_path(
@@ -293,28 +369,61 @@ def _resolve_new_target_path(
     key: str,
     folder_subdir: str = "",
 ) -> Path:
-    parts = [course_folder, category]
+    resolved_root = Path(library_root).resolve()
+    parent_parts = [course_folder, category]
     if folder_subdir:
-        parts.append(folder_subdir)
-    parts.append(filename)
-    target = ensure_within_root(library_root, Path(*parts))
-    rel_posix = target.relative_to(library_root).as_posix()
+        parent_parts.append(folder_subdir)
+    parent_dir = ensure_study_path_within_root(resolved_root, Path(*parent_parts))
 
     active_claimed = {
-        entry.relative_path.replace("\\", "/")
+        entry.relative_path.replace("\\", "/").lower()
         for other_key, entry in entries.items()
         if other_key != key and not entry.deleted
     }
-    if target.exists() or rel_posix in active_claimed:
-        target = ensure_within_root(library_root, disambiguate_path(target, module_id))
-    return target
+
+    def _candidate_for(name: str) -> tuple[Path, str]:
+        clamped = clamp_filename_for_root(resolved_root, parent_dir, name)
+        cand = ensure_study_path_within_root(resolved_root, parent_dir / clamped)
+        return cand, cand.relative_to(resolved_root).as_posix()
+
+    target, rel_posix = _candidate_for(filename)
+    if not target.exists() and rel_posix.lower() not in active_claimed:
+        return target
+
+    base_path = Path(filename)
+    counter = 1
+    while True:
+        tag = f" (m{module_id})" if counter == 1 else f" (m{module_id} {counter})"
+        candidate_name = _clamp_with_suffix(resolved_root, parent_dir, base_path.stem, tag, base_path.suffix)
+        target, rel_posix = _candidate_for(candidate_name)
+        if not target.exists() and rel_posix.lower() not in active_claimed:
+            return target
+        counter += 1
 
 
 def _resolve_conflict_path(local_path: Path, library_root: Path, remote_sha: str) -> tuple[Path, bool]:
     """Return `(conflict_path, already_present_with_same_hash)` for a locally edited file."""
     date_tag = _today_date_str()
-    base_name = f"{local_path.stem} (WBLE Updated {date_tag}){local_path.suffix}"
-    candidate = ensure_within_root(library_root, local_path.with_name(base_name))
+    base_tag = f" (WBLE Updated {date_tag})"
+    base_name = _clamp_with_suffix(library_root, local_path.parent, local_path.stem, base_tag, local_path.suffix)
+    clamped_stem = base_name[: len(base_name) - len(base_tag) - len(local_path.suffix)] if base_name.endswith(f"{base_tag}{local_path.suffix}") else local_path.stem
+
+    if local_path.parent.is_dir():
+        prefixes = (f"{local_path.stem} (WBLE Updated ",)
+        if clamped_stem != local_path.stem:
+            prefixes = (f"{local_path.stem} (WBLE Updated ", f"{clamped_stem} (WBLE Updated ")
+        expected_suffix = f"){local_path.suffix}"
+        for sibling in sorted(local_path.parent.iterdir(), key=lambda p: p.name):
+            if (
+                sibling.name.startswith(prefixes)
+                and sibling.name.endswith(expected_suffix)
+                and not is_symlink_or_junction(sibling)
+                and sibling.is_file()
+                and sha256_file(sibling) == remote_sha
+            ):
+                return sibling, True
+
+    candidate = ensure_study_path_within_root(library_root, local_path.with_name(base_name))
     if not candidate.exists():
         return candidate, False
     if sha256_file(candidate) == remote_sha:
@@ -322,8 +431,9 @@ def _resolve_conflict_path(local_path: Path, library_root: Path, remote_sha: str
 
     index = 2
     while True:
-        numbered_name = f"{local_path.stem} (WBLE Updated {date_tag} {index}){local_path.suffix}"
-        numbered = ensure_within_root(library_root, local_path.with_name(numbered_name))
+        tag_n = f" (WBLE Updated {date_tag} {index})"
+        numbered_name = _clamp_with_suffix(library_root, local_path.parent, local_path.stem, tag_n, local_path.suffix)
+        numbered = ensure_study_path_within_root(library_root, local_path.with_name(numbered_name))
         if not numbered.exists():
             return numbered, False
         if sha256_file(numbered) == remote_sha:
@@ -359,7 +469,7 @@ def _store_resource_bytes(
             summary.skipped += 1
             return
 
-        local_path = ensure_within_root(library_root, Path(existing.relative_path))
+        local_path = ensure_study_path_within_root(library_root, existing.relative_path)
         if local_path.exists():
             if remote_sha == existing.original_sha256:
                 if remote_etag is not None:
@@ -381,6 +491,10 @@ def _store_resource_bytes(
                 return
 
             conflict_path, already_saved = _resolve_conflict_path(local_path, library_root, remote_sha)
+            if remote_etag is not None:
+                existing.remote_etag = remote_etag
+            if last_modified is not None:
+                existing.last_modified = last_modified
             if already_saved:
                 summary.skipped += 1
                 return
@@ -499,7 +613,7 @@ def _store_fetch_leaf(
         return
 
     if _is_html_response(resp):
-        if not is_logged_in_html(resp.text):
+        if is_login_page_html(resp.text):
             raise SessionExpiredError("WBLE session expired while fetching resource.")
         payload = _clean_html_body(resp.text, resource.title)
         base_name = Path(sub_path).stem if sub_path else (resource.title.strip() or f"resource_{resource.module_id}")
@@ -623,7 +737,7 @@ def extract_course(
         cond_headers = _conditional_headers_for(direct_entry, resolved_root, res.url)
         try:
             fetch = _fetch_with_redirect_guard(client, res.url, headers=cond_headers)
-        except httpx.TooManyRedirects as exc:
+        except (httpx.TooManyRedirects, ValueError) as exc:
             summary.warnings.append(str(exc))
             continue
 
@@ -637,57 +751,71 @@ def extract_course(
             or fetch.response.status_code == 304
             or not _is_html_response(fetch.response)
         ):
-            _store_fetch_leaf(
-                client=client,
-                library_root=resolved_root,
-                course=course,
-                course_folder=course_folder,
-                resource=res,
-                target_url=res.url,
-                sub_path="",
-                neighbor_categories=neighbor_cats,
-                updated_sibling=updated_sibling,
-                entries=entries,
-                summary=summary,
-                prefetched=fetch,
-            )
+            try:
+                _store_fetch_leaf(
+                    client=client,
+                    library_root=resolved_root,
+                    course=course,
+                    course_folder=course_folder,
+                    resource=res,
+                    target_url=res.url,
+                    sub_path="",
+                    neighbor_categories=neighbor_cats,
+                    updated_sibling=updated_sibling,
+                    entries=entries,
+                    summary=summary,
+                    prefetched=fetch,
+                )
+            except (httpx.TooManyRedirects, ValueError) as exc:
+                summary.warnings.append(str(exc))
             continue
 
-        if not is_logged_in_html(fetch.response.text):
+        if is_login_page_html(fetch.response.text):
             raise SessionExpiredError("WBLE session expired while fetching resource page.")
 
-        embedded_urls = _extract_embedded_urls(fetch.response.text, fetch.final_url)
+        try:
+            embedded_urls = _extract_embedded_urls(fetch.response.text, fetch.final_url)
+        except ValueError as exc:
+            summary.warnings.append(str(exc))
+            continue
+
         if not embedded_urls:
-            _store_fetch_leaf(
-                client=client,
-                library_root=resolved_root,
-                course=course,
-                course_folder=course_folder,
-                resource=res,
-                target_url=res.url,
-                sub_path="",
-                neighbor_categories=neighbor_cats,
-                updated_sibling=updated_sibling,
-                entries=entries,
-                summary=summary,
-                prefetched=fetch,
-            )
+            try:
+                _store_fetch_leaf(
+                    client=client,
+                    library_root=resolved_root,
+                    course=course,
+                    course_folder=course_folder,
+                    resource=res,
+                    target_url=res.url,
+                    sub_path="",
+                    neighbor_categories=neighbor_cats,
+                    updated_sibling=updated_sibling,
+                    entries=entries,
+                    summary=summary,
+                    prefetched=fetch,
+                )
+            except (httpx.TooManyRedirects, ValueError) as exc:
+                summary.warnings.append(str(exc))
             continue
 
         if len(embedded_urls) == 1:
-            _store_fetch_leaf(
-                client=client,
-                library_root=resolved_root,
-                course=course,
-                course_folder=course_folder,
-                resource=res,
-                target_url=embedded_urls[0],
-                sub_path="",
-                neighbor_categories=neighbor_cats,
-                updated_sibling=updated_sibling,
-                entries=entries,
-                summary=summary,
-            )
+            try:
+                _store_fetch_leaf(
+                    client=client,
+                    library_root=resolved_root,
+                    course=course,
+                    course_folder=course_folder,
+                    resource=res,
+                    target_url=embedded_urls[0],
+                    sub_path="",
+                    neighbor_categories=neighbor_cats,
+                    updated_sibling=updated_sibling,
+                    entries=entries,
+                    summary=summary,
+                )
+            except (httpx.TooManyRedirects, ValueError) as exc:
+                summary.warnings.append(str(exc))
             continue
 
         folder_subdir = sanitize_filename(res.title.strip() or f"folder_{res.module_id}")
@@ -709,7 +837,7 @@ def extract_course(
                     summary=summary,
                     folder_subdir=folder_subdir,
                 )
-            except httpx.TooManyRedirects as exc:
+            except (httpx.TooManyRedirects, ValueError) as exc:
                 summary.warnings.append(str(exc))
 
     _emit_progress(on_progress, f"Finished {course_folder}")

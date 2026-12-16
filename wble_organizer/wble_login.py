@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+import http.cookiejar
 from http.cookies import SimpleCookie
 import json
 from pathlib import Path
 import threading
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import webview
@@ -21,6 +22,7 @@ WBLE_LOGIN_URL = "https://ewble-sl.utar.edu.my/login/index.php"
 WBLE_HOME_URL = "https://ewble-sl.utar.edu.my/"
 
 _ALLOWED_COOKIE_ROOT_DOMAIN = "utar.edu.my"
+_MAX_SESSION_REDIRECT_HOPS = 3
 _LOGIN_DOM_CHECK_JS = (
     "Boolean("
     "document.querySelector('a[href*=\"logout.php\"]') && "
@@ -44,8 +46,12 @@ __all__ = [
 def _is_allowed_cookie_domain(raw_domain: str) -> bool:
     domain = raw_domain.strip().lower().lstrip(".")
     if not domain:
-        return True
-    return domain == _ALLOWED_COOKIE_ROOT_DOMAIN or domain.endswith(f".{_ALLOWED_COOKIE_ROOT_DOMAIN}")
+        return False
+    return (
+        domain == WBLE_HOST.lower()
+        or domain == _ALLOWED_COOKIE_ROOT_DOMAIN
+        or domain.endswith(f".{_ALLOWED_COOKIE_ROOT_DOMAIN}")
+    )
 
 
 def cookies_from_webview(raw_cookies: list[Any]) -> dict[str, str]:
@@ -69,15 +75,35 @@ def build_authenticated_client(
     user_agent: str,
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
-    """Create an httpx.Client with WBLE-scoped session cookies and browser User-Agent."""
+    """Create an httpx.Client with WBLE-scoped HTTPS-only session cookies and browser User-Agent."""
     jar = httpx.Cookies()
     for name, value in cookies.items():
-        jar.set(name, value, domain=WBLE_HOST, path="/")
+        jar.jar.set_cookie(
+            http.cookiejar.Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=WBLE_HOST,
+                domain_specified=True,
+                domain_initial_dot=False,
+                path="/",
+                path_specified=True,
+                secure=True,
+                expires=None,
+                discard=True,
+                comment=None,
+                comment_url=None,
+                rest={},
+                rfc2109=False,
+            )
+        )
     headers = {"User-Agent": user_agent} if user_agent else {}
     return httpx.Client(
         cookies=jar,
         headers=headers,
-        follow_redirects=True,
+        follow_redirects=False,
         timeout=30.0,
         transport=transport,
     )
@@ -85,31 +111,56 @@ def build_authenticated_client(
 
 def check_session_alive(client: httpx.Client) -> bool:
     """Return True when the client still has an active logged-in WBLE session."""
-    try:
-        resp = client.get(WBLE_HOME_URL, follow_redirects=True)
-    except httpx.HTTPError:
-        return False
+    current_url = WBLE_HOME_URL
+    for _ in range(_MAX_SESSION_REDIRECT_HOPS + 1):
+        parsed = urlparse(current_url)
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != WBLE_HOST.lower():
+            return False
+        if "/login/index.php" in parsed.path.lower():
+            return False
 
-    if "/login/index.php" in resp.url.path.lower():
-        return False
-    if resp.status_code >= 400:
-        return False
-    return is_logged_in_html(resp.text)
+        try:
+            resp = client.get(current_url, follow_redirects=False)
+        except httpx.HTTPError:
+            return False
+
+        if 300 <= resp.status_code < 400 and "location" in resp.headers:
+            current_url = urljoin(current_url, resp.headers["location"].strip())
+            continue
+
+        if resp.status_code >= 400:
+            return False
+        if "/login/index.php" in resp.url.path.lower():
+            return False
+        return is_logged_in_html(resp.text)
+
+    return False
 
 
 def js_fetch_resource_bytes(window: Any, url: str, timeout: float = 30.0) -> bytes:
-    """Fallback helper that fetches a WBLE URL inside WebView2 using credentials='include'."""
+    """Fallback helper that fetches an HTTPS WBLE URL inside WebView2 using credentials='include'."""
     parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() != WBLE_HOST.lower():
-        raise ValueError(f"Refusing WebView2 JS fetch outside {WBLE_HOST}: {url}")
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != WBLE_HOST.lower():
+        raise ValueError(f"Refusing WebView2 JS fetch outside https://{WBLE_HOST}: {url}")
 
     url_literal = json.dumps(url)
+    expected_origin = json.dumps(f"https://{WBLE_HOST.lower()}")
     script = (
         "(async function() {\n"
         "  try {\n"
         f"    const resp = await fetch({url_literal}, {{ credentials: 'include' }});\n"
+        "    const finalUrl = resp.url || '';\n"
+        "    let originOk = false;\n"
+        "    try {\n"
+        f"      originOk = new URL(finalUrl).origin.toLowerCase() === {expected_origin};\n"
+        "    } catch (_e) {\n"
+        "      originOk = false;\n"
+        "    }\n"
+        "    if (!originOk) {\n"
+        "      return { ok: false, status: resp.status, url: finalUrl, error: 'Refusing cross-origin redirect' };\n"
+        "    }\n"
         "    if (!resp.ok) {\n"
-        "      return { ok: false, status: resp.status, url: resp.url || '', error: 'HTTP ' + resp.status };\n"
+        "      return { ok: false, status: resp.status, url: finalUrl, error: 'HTTP ' + resp.status };\n"
         "    }\n"
         "    const buf = await resp.arrayBuffer();\n"
         "    const bytes = new Uint8Array(buf);\n"
@@ -118,7 +169,7 @@ def js_fetch_resource_bytes(window: Any, url: str, timeout: float = 30.0) -> byt
         "    for (let i = 0; i < bytes.length; i += chunkSize) {\n"
         "      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));\n"
         "    }\n"
-        "    return { ok: true, url: resp.url || '', b64: btoa(parts.join('')) };\n"
+        "    return { ok: true, url: finalUrl, b64: btoa(parts.join('')) };\n"
         "  } catch (err) {\n"
         "    return { ok: false, url: '', error: String(err) };\n"
         "  }\n"
@@ -145,8 +196,12 @@ def js_fetch_resource_bytes(window: Any, url: str, timeout: float = 30.0) -> byt
         raise RuntimeError(f"Unexpected WebView2 fetch payload: {payload!r}")
 
     final_url = str(payload.get("url") or "")
-    if "/login/index.php" in urlparse(final_url).path.lower():
-        raise SessionExpiredError("WBLE session expired during WebView2 resource fetch.")
+    if final_url:
+        final_parsed = urlparse(final_url)
+        if "/login/index.php" in final_parsed.path.lower():
+            raise SessionExpiredError("WBLE session expired during WebView2 resource fetch.")
+        if final_parsed.scheme.lower() != "https" or (final_parsed.hostname or "").lower() != WBLE_HOST.lower():
+            raise ValueError(f"WebView2 JS fetch redirected outside https://{WBLE_HOST}: {final_url}")
 
     if not payload.get("ok"):
         raise RuntimeError(str(payload.get("error") or f"WebView2 fetch failed for {url}"))
@@ -187,7 +242,10 @@ def _create_login_window_and_poller(
                 try:
                     current_url = window.get_current_url() or ""
                     parsed = urlparse(current_url)
-                    on_wble_host = (parsed.hostname or "").lower() == WBLE_HOST.lower()
+                    on_wble_host = (
+                        parsed.scheme.lower() == "https"
+                        and (parsed.hostname or "").lower() == WBLE_HOST.lower()
+                    )
                     off_login_page = "/login/index.php" not in parsed.path.lower()
                     if on_wble_host and off_login_page and bool(window.evaluate_js(_LOGIN_DOM_CHECK_JS)):
                         cookies = cookies_from_webview(window.get_cookies())

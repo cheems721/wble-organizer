@@ -3,7 +3,13 @@ import httpx
 import pytest
 
 from wble_organizer.models import Course, ManifestEntry, SessionExpiredError
-from wble_organizer.wble_extractor import WBLE_HOST, extract_course
+from wble_organizer.wble_extractor import (
+    WBLE_HOST,
+    _build_shortcut_payload,
+    _check_wble_url_boundary,
+    _clean_html_body,
+    extract_course,
+)
 
 
 def test_external_redirect_saves_url_shortcut_not_html(tmp_path: Path):
@@ -374,5 +380,192 @@ def test_http_error_html_pages_warn_and_continue_without_session_expired(tmp_pat
     assert any("HTTP 500" in w for w in summary.warnings)
     assert "920::" not in entries and "921::" not in entries
     assert entries["922::"].relative_path == "UECM1723 Math/Lecture/Valid Lecture.pdf"
+
+
+def test_frameset_wrapper_and_uploaded_html_do_not_false_expire_session(tmp_path: Path):
+    course_html = (
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=1">Out</a>'
+        '<table><tr id="section-1"><td><ul>'
+        '<li class="activity resource" id="module-930"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=930"><img class="activityicon" src="pdf.gif"><span>Frameset Slides</span></a></li>'
+        '<li class="activity resource" id="module-931"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=931"><img class="activityicon" src="html.gif"><span>Uploaded Guide</span></a></li>'
+        '</ul></td></tr></table>'
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "course/view.php" in u:
+            return httpx.Response(200, text=course_html, headers={"content-type": "text/html"})
+        if "id=930" in u:
+            # Moodle 1.9 <frameset> wrapper with no logout link in outer frameset
+            return httpx.Response(
+                200,
+                text=(
+                    '<frameset rows="100,*">'
+                    '<frame src="view.php?id=930&frameset=top"/>'
+                    '<frame src="https://ewble-sl.utar.edu.my/file.php/16240/FramesetSlides.pdf"/>'
+                    "</frameset>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if "FramesetSlides.pdf" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 frameset", headers={"content-type": "application/pdf"})
+        if "id=931" in u:
+            # Uploaded HTML file without Moodle logout link
+            return httpx.Response(
+                200,
+                text="<html><body><h1>Course Syllabus</h1><p>Read carefully.</p></body></html>",
+                headers={"content-type": "text/html"},
+            )
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    entries: dict[str, ManifestEntry] = {}
+    summary = extract_course(client, Course("16240", "UECM1723 Math", "UECM1723 Math", True), tmp_path, entries)
+
+    assert summary.downloaded == 2
+    assert (tmp_path / entries["930::"].relative_path).read_bytes() == b"%PDF-1.4 frameset"
+    assert "Course Syllabus" in (tmp_path / entries["931::"].relative_path).read_text(encoding="utf-8")
+
+
+def test_uri_scheme_crlf_guards_and_html_sanitization(tmp_path: Path):
+    for bad_url in (
+        "https://example.com/\r\nURL=evil",
+        "https://example.com/\x00foo",
+        "javascript:alert(1)",
+        "file:///C:/Windows/win.ini",
+        "data:text/html,<script>alert(1)</script>",
+        "mailto:user@example.com",
+        "ms-msdt:/id PCWDiagnostic",
+        "http://ewble-sl.utar.edu.my/file.php/1/a.pdf",
+    ):
+        with pytest.raises(ValueError):
+            _check_wble_url_boundary(bad_url)
+
+    with pytest.raises(SessionExpiredError):
+        _check_wble_url_boundary("https://ewble-sl.utar.edu.my/login/index.php")
+    assert _check_wble_url_boundary("https://teams.microsoft.com/abc") == "https://teams.microsoft.com/abc"
+    assert _check_wble_url_boundary("https://ewble-sl.utar.edu.my/file.php/1/a.pdf") is None
+
+    for bad_shortcut in ("javascript:alert(1)", "file:///C:/x", "https://example.com\r\nIconFile=evil"):
+        with pytest.raises(ValueError):
+            _build_shortcut_payload(bad_shortcut)
+
+    # _clean_html_body strips active tags, on* handlers, and dangerous URI schemes, and adds CSP
+    dirty = (
+        '<html><head><meta http-equiv="refresh" content="0;url=https://evil.com"><base href="https://evil.com">'
+        '<link rel="stylesheet" href="https://evil.com/x.css"><script>alert(1)</script></head>'
+        '<body onload="alert(1)">'
+        '<div class="generalbox">'
+        '<p onclick="alert(2)">Hello</p>'
+        '<a href="javascript:alert(3)">BadJS</a>'
+        '<a href="java\nscript:alert(4)">NewlineJS</a>'
+        '<a href="https://utar.edu.my/info">SafeLink</a>'
+        '<img src="data:image/png;base64,AAAA" onerror="alert(5)">'
+        '<iframe src="https://evil.com"></iframe><form action="https://evil.com"></form>'
+        "<svg><script>alert(6)</script></svg><math></math><object data=x></object><embed src=x>"
+        "</div></body></html>"
+    )
+    cleaned = _clean_html_body(dirty, "Safe Title").decode("utf-8")
+    assert '<meta http-equiv="Content-Security-Policy"' in cleaned
+    assert "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; base-uri 'none'; form-action 'none';" in cleaned
+    assert "<script" not in cleaned
+    assert "<iframe" not in cleaned
+    assert "<form" not in cleaned
+    assert "<svg" not in cleaned
+    assert "<math" not in cleaned
+    assert "<object" not in cleaned
+    assert "<embed" not in cleaned
+    assert "<base" not in cleaned
+    assert 'http-equiv="refresh"' not in cleaned
+    assert "onclick" not in cleaned
+    assert "onerror" not in cleaned
+    assert "javascript:" not in cleaned
+    assert "java\nscript:" not in cleaned
+    assert "data:image" not in cleaned
+    assert 'href="https://utar.edu.my/info"' in cleaned
+
+    # Unsupported scheme inside single embedded iframe warns and continues instead of crashing
+    course_html = (
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=1">Out</a>'
+        '<table><tr id="section-1"><td><ul>'
+        '<li class="activity resource" id="module-940"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=940"><img class="activityicon" src="web.gif"><span>Bad Embedded</span></a></li>'
+        '<li class="activity resource" id="module-941"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=941"><img class="activityicon" src="pdf.gif"><span>Good After Bad</span></a></li>'
+        '</ul></td></tr></table>'
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "course/view.php" in u:
+            return httpx.Response(200, text=course_html, headers={"content-type": "text/html"})
+        if "id=940" in u:
+            return httpx.Response(
+                200,
+                text='<a href="https://ewble-sl.utar.edu.my/login/logout.php">o</a><iframe src="http://ewble-sl.utar.edu.my/insecure.pdf"></iframe>',
+                headers={"content-type": "text/html"},
+            )
+        if "id=941" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 good", headers={"content-type": "application/pdf"})
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    entries: dict[str, ManifestEntry] = {}
+    summary = extract_course(client, Course("16240", "UECM1723 Math", "UECM1723 Math", True), tmp_path, entries)
+    assert summary.downloaded == 1
+    assert len(summary.warnings) == 1
+    assert "941::" in entries
+
+
+def test_secondary_collision_loop_and_cross_day_conflict_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    course = Course("16240", "UECM1723 Math", "UECM1723 Math", True)
+    course_html = (
+        '<a href="https://ewble-sl.utar.edu.my/login/logout.php?sesskey=1">Out</a>'
+        '<table><tr id="section-1"><td><ul>'
+        '<li class="activity resource" id="module-950"><a href="https://ewble-sl.utar.edu.my/mod/resource/view.php?id=950"><img class="activityicon" src="pdf.gif"><span>Question</span></a></li>'
+        '</ul></td></tr></table>'
+    )
+    existing_dir = tmp_path / "UECM1723 Math" / "Others"
+    existing_dir.mkdir(parents=True)
+    (existing_dir / "Question.pdf").write_bytes(b"personal")
+    (existing_dir / "Question (m950).pdf").write_bytes(b"already-disambiguated")
+
+    state = {"bytes": b"%PDF-1.4 v1", "etag": '"e1"', "date": "2026-12-16"}
+    monkeypatch.setattr("wble_organizer.wble_extractor._today_date_str", lambda: state["date"])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "course/view.php" in str(req.url):
+            return httpx.Response(200, text=course_html, headers={"content-type": "text/html"})
+        return httpx.Response(
+            200,
+            content=state["bytes"],
+            headers={"content-type": "application/pdf", "etag": state["etag"], "last-modified": "Tue, 16 Dec 2026 00:00:00 GMT"},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    entries: dict[str, ManifestEntry] = {}
+    s1 = extract_course(client, course, tmp_path, entries)
+    assert s1.downloaded == 1
+    assert entries["950::"].relative_path == "UECM1723 Math/Others/Question (m950 2).pdf"
+    orig_sha = entries["950::"].original_sha256
+
+    # User edits local file; lecturer uploads v2 on Day 1 -> conflict copy created & remote_etag updated
+    local_file = tmp_path / entries["950::"].relative_path
+    local_file.write_bytes(b"%PDF-1.4 v1 + user annotations")
+    state["bytes"] = b"%PDF-1.4 v2"
+    state["etag"] = '"e2"'
+    s2 = extract_course(client, course, tmp_path, entries)
+    assert s2.updated_conflicts == 1
+    assert entries["950::"].original_sha256 == orig_sha
+    assert entries["950::"].remote_etag == '"e2"'
+    assert (existing_dir / "Question (m950 2) (WBLE Updated 2026-12-16).pdf").exists()
+
+    # Day 2: same v2 bytes arrive (even without 304) -> cross-day sibling dedup skips duplicate
+    state["date"] = "2026-12-17"
+    s3 = extract_course(client, course, tmp_path, entries)
+    assert s3.updated_conflicts == 0
+    assert s3.skipped == 1
+    assert not (existing_dir / "Question (m950 2) (WBLE Updated 2026-12-17).pdf").exists()
 
 

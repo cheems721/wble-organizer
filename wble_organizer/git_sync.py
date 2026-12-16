@@ -10,9 +10,26 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
-from wble_organizer.manifest import MANIFEST_REL_PATH, load_manifest, merge_manifests, save_manifest, reconcile_workspace
-from wble_organizer.models import FileLockedError, HistoryCommit, ManifestEntry, PdfMergeResult, SyncConflict, SyncResult
+from wble_organizer.manifest import (
+    COURSES_REL_PATH,
+    MANIFEST_REL_PATH,
+    load_manifest,
+    merge_manifests,
+    reconcile_workspace,
+    save_courses,
+    save_manifest,
+)
+from wble_organizer.models import (
+    Course,
+    FileLockedError,
+    HistoryCommit,
+    ManifestEntry,
+    PdfMergeResult,
+    SyncConflict,
+    SyncResult,
+)
 from wble_organizer.paths import atomic_write_bytes, ensure_within_root
 from wble_organizer.pdf_merger import analyze_pdf_merge, apply_pdf_merge
 
@@ -20,6 +37,8 @@ MAX_FILE_SIZE_BYTES = 95 * 1024 * 1024
 
 LOCAL_BACKUPS_REL_DIR = ".wble-organizer/local/backups"
 LOCAL_PREVIEWS_REL_DIR = ".wble-organizer/local/previews"
+LOCAL_SYNC_STATE_REL_PATH = ".wble-organizer/local/sync_state.json"
+LOCAL_PENDING_DELETE_EDIT_REL_PATH = ".wble-organizer/local/pending_delete_edit.json"
 
 GITIGNORE_PATTERNS: tuple[str, ...] = (
     ".wble-organizer/local/",
@@ -35,8 +54,18 @@ _DEFAULT_GIT_USER_EMAIL = "wble-organizer@local"
 _STAGE_BATCH_SIZE = 50
 _VALID_CONFLICT_CHOICES = frozenset({"local", "remote", "both", "merge"})
 
-_LOCKED_UNLINK_RE = re.compile(r"unable to (?:unlink old|create file) '([^']+)'", re.IGNORECASE)
-_LOCKED_PATH_QUOTED_RE = re.compile(r"'([^']+)': Permission denied", re.IGNORECASE)
+_URL_CREDS_RE = re.compile(r"://[^/\s@]+@")
+_HELPER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_.-]+::")
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SCP_REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:")
+_LOCKED_UNLINK_RE = re.compile(
+    r"""unable to (?:unlink old|create(?: file)?)\s+(?:'([^']+)'|"([^"]+)"|([^\r\n(:]+?))(?=\s*[:(\r\n]|$)""",
+    re.IGNORECASE,
+)
+_LOCKED_PATH_QUOTED_RE = re.compile(
+    r"""(?:'([^']+)'|"([^"]+)"|(?:^|:\s+)([^\r\n:'"]+))\s*:\s*Permission denied""",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 class GitSyncError(RuntimeError):
@@ -52,6 +81,10 @@ def _git_env() -> dict[str, str]:
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GCM_INTERACTIVE", "never")
     return env
+
+
+def _redact_git_text(text: str) -> str:
+    return _URL_CREDS_RE.sub("://***@", text)
 
 
 def _run_git(
@@ -79,8 +112,9 @@ def _run_git(
     if check and proc.returncode != 0:
         stderr = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode("utf-8", errors="replace")
         stdout = proc.stdout if isinstance(proc.stdout, str) else proc.stdout.decode("utf-8", errors="replace")
-        detail = (stderr or stdout).strip()
-        raise GitSyncError(f"git {' '.join(args)} failed (exit {proc.returncode}): {detail}")
+        detail = _redact_git_text((stderr or stdout).strip())
+        safe_args = _redact_git_text(" ".join(args))
+        raise GitSyncError(f"git {safe_args} failed (exit {proc.returncode}): {detail}")
     return proc
 
 
@@ -89,8 +123,15 @@ def _validate_branch_name(branch: str) -> str:
     if (
         not cleaned
         or cleaned.startswith("-")
+        or cleaned.startswith("+")
+        or cleaned.startswith("/")
+        or cleaned.endswith("/")
+        or cleaned.endswith(".")
+        or cleaned.endswith(".lock")
         or ".." in cleaned
-        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or "@{" in cleaned
+        or "//" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
         or any(bad in cleaned for bad in ("\\", ":", "~", "^", "?", "*", "["))
     ):
         raise ValueError(f"Invalid Git branch name: {branch!r}")
@@ -105,7 +146,7 @@ def _validate_commit_ref(commit_sha: str) -> str:
         or ".." in cleaned
         or ":" in cleaned
         or "@{" in cleaned
-        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
     ):
         raise ValueError(f"Invalid Git commit reference: {commit_sha!r}")
     return cleaned
@@ -113,8 +154,38 @@ def _validate_commit_ref(commit_sha: str) -> str:
 
 def _validate_remote_url(remote_url: str) -> str:
     cleaned = remote_url.strip()
-    if not cleaned or cleaned.startswith("-") or any(ord(ch) < 32 for ch in cleaned):
+    if not cleaned or cleaned.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError(f"Invalid Git remote URL: {remote_url!r}")
+    if _HELPER_PREFIX_RE.match(cleaned):
+        raise ValueError(f"Unsupported Git remote helper URL: {remote_url!r}")
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+        raise ValueError(f"UNC paths are not allowed for Git remote URL: {remote_url!r}")
+
+    if "://" in cleaned:
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme == "https":
+            if not parsed.hostname:
+                raise ValueError(f"Git remote URL missing host: {remote_url!r}")
+            if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                raise ValueError(f"Embedded credentials are not allowed in HTTPS Git remote URL: {remote_url!r}")
+            return cleaned
+        if scheme == "ssh":
+            if not parsed.hostname:
+                raise ValueError(f"Git remote URL missing host: {remote_url!r}")
+            if parsed.password is not None:
+                raise ValueError(f"Embedded password is not allowed in SSH Git remote URL: {remote_url!r}")
+            return cleaned
+        if scheme == "file":
+            if parsed.netloc or not parsed.path.strip("/"):
+                raise ValueError(f"Only local file:/// paths are allowed for Git file remotes: {remote_url!r}")
+            return cleaned
+        raise ValueError(f"Unsupported Git remote URL scheme: {remote_url!r}")
+
+    if _WIN_DRIVE_ABS_RE.match(cleaned) or _SCP_REMOTE_RE.match(cleaned):
+        return cleaned
+    if ":" in cleaned:
+        raise ValueError(f"Unsupported Git remote URL format: {remote_url!r}")
     return cleaned
 
 
@@ -202,6 +273,7 @@ def init_library_repo(
 
     _run_git(root, ["config", "--local", "core.quotepath", "false"])
     _run_git(root, ["config", "--local", "core.autocrlf", "false"])
+    _run_git(root, ["config", "--local", "core.longpaths", "true"])
     _ensure_git_user_if_unset(root)
     _ensure_gitignore(root)
 
@@ -287,13 +359,37 @@ def _staged_change_count(library_root: Path) -> int:
     return len(_list_nul_paths(library_root, ["ls-files", "--cached", "-z"]))
 
 
-def _reconcile_manifest_if_present(library_root: Path) -> None:
+def _read_pending_restores(library_root: Path) -> set[str]:
+    state_path = Path(library_root) / LOCAL_SYNC_STATE_REL_PATH
+    if not state_path.is_file():
+        return set()
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    raw = data.get("pending_restores")
+    if not isinstance(raw, list):
+        return set()
+    return {str(k) for k in raw if k}
+
+
+def _reconcile_manifest_if_present(
+    library_root: Path,
+    preserve_missing_keys: set[str] | None = None,
+) -> None:
     root = Path(library_root).resolve()
     manifest_file = root / MANIFEST_REL_PATH
     if not manifest_file.exists():
         return
     manifest = load_manifest(root)
-    updated, moved_keys, deleted_keys = reconcile_workspace(root, manifest)
+    preserve = set(preserve_missing_keys or ()) | _read_pending_restores(root)
+    updated, moved_keys, deleted_keys = reconcile_workspace(
+        root,
+        manifest,
+        preserve_missing_keys=preserve or None,
+    )
     if updated != manifest or moved_keys or deleted_keys:
         save_manifest(root, updated)
 
@@ -374,6 +470,76 @@ def _auto_resolve_gitignore_conflict(library_root: Path) -> None:
     _run_git(root, ["add", "--", ".gitignore"])
 
 
+def _parse_courses_bytes(raw: bytes | None) -> list[Course]:
+    if not raw:
+        return []
+    data = json.loads(raw.decode("utf-8"))
+    if isinstance(data, dict) and "courses" in data and isinstance(data["courses"], list):
+        raw_courses = data["courses"]
+    elif isinstance(data, list):
+        raw_courses = data
+    else:
+        raise ValueError("Invalid courses JSON in Git stage")
+    return [Course.from_dict(item) for item in raw_courses]
+
+
+def _merge_course_field(base_val: Any, local_val: Any, remote_val: Any, has_base: bool) -> Any:
+    if local_val == remote_val:
+        return local_val
+    if has_base:
+        if local_val == base_val:
+            return remote_val
+        if remote_val == base_val:
+            return local_val
+    return local_val
+
+
+def _auto_resolve_courses_conflict(library_root: Path) -> None:
+    root = Path(library_root).resolve()
+    base_list = _parse_courses_bytes(_read_git_blob(root, f":1:{COURSES_REL_PATH}"))
+    local_list = _parse_courses_bytes(_read_git_blob(root, f":2:{COURSES_REL_PATH}"))
+    remote_list = _parse_courses_bytes(_read_git_blob(root, f":3:{COURSES_REL_PATH}"))
+
+    base_by_id = {c.course_id: c for c in base_list}
+    local_by_id = {c.course_id: c for c in local_list}
+    remote_by_id = {c.course_id: c for c in remote_list}
+
+    ordered_ids = list(
+        dict.fromkeys(
+            [
+                *(c.course_id for c in local_list),
+                *(c.course_id for c in remote_list),
+                *(c.course_id for c in base_list),
+            ]
+        )
+    )
+
+    merged: list[Course] = []
+    for cid in ordered_ids:
+        b = base_by_id.get(cid)
+        l = local_by_id.get(cid)
+        r = remote_by_id.get(cid)
+        if l is not None and r is not None:
+            has_base = b is not None
+            merged.append(
+                Course(
+                    course_id=cid,
+                    raw_title=_merge_course_field(b.raw_title if b else None, l.raw_title, r.raw_title, has_base),
+                    folder_name=_merge_course_field(b.folder_name if b else None, l.folder_name, r.folder_name, has_base),
+                    enabled=_merge_course_field(b.enabled if b else None, l.enabled, r.enabled, has_base),
+                )
+            )
+        elif l is not None:
+            if b is None or l != b:
+                merged.append(l)
+        elif r is not None:
+            if b is None or r != b:
+                merged.append(r)
+
+    save_courses(root, merged)
+    _run_git(root, ["add", "--", COURSES_REL_PATH])
+
+
 def _auto_resolve_manifest_conflict(library_root: Path) -> list[dict[str, Any]]:
     root = Path(library_root).resolve()
     base_entries = _parse_manifest_bytes(_read_git_blob(root, f":1:{MANIFEST_REL_PATH}"))
@@ -413,6 +579,15 @@ def _build_conflict_descriptor(
 ) -> SyncConflict:
     has_local = 2 in stages
     has_remote = 3 in stages
+    if not has_local and not has_remote:
+        return SyncConflict(
+            path=rel_path,
+            kind="delete_edit",
+            message=(
+                f"File '{rel_path}' was renamed or removed differently on both sides. "
+                "Resolve to clear the obsolete path while keeping renamed copies."
+            ),
+        )
     if not has_local or not has_remote:
         deleted_side = "locally" if not has_local else "on remote"
         modified_side = "on remote" if not has_local else "locally"
@@ -460,7 +635,9 @@ def _extract_locked_path_from_stderr(library_root: Path, stderr: str) -> Path | 
     for pattern in (_LOCKED_UNLINK_RE, _LOCKED_PATH_QUOTED_RE):
         match = pattern.search(stderr)
         if match:
-            rel = match.group(1)
+            rel = next((group for group in match.groups() if group), "").strip()
+            if not rel:
+                continue
             try:
                 return ensure_within_root(library_root, Path(rel.replace("\\", "/")))
             except ValueError:
@@ -468,9 +645,49 @@ def _extract_locked_path_from_stderr(library_root: Path, stderr: str) -> Path | 
     return None
 
 
+def _read_pending_delete_edit_conflicts(library_root: Path) -> list[dict[str, Any]]:
+    path = Path(library_root) / LOCAL_PENDING_DELETE_EDIT_REL_PATH
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+def _write_pending_delete_edit_conflicts(library_root: Path, items: list[dict[str, Any]]) -> None:
+    path = Path(library_root) / LOCAL_PENDING_DELETE_EDIT_REL_PATH
+    if not items:
+        if path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return
+    atomic_write_bytes(path, (json.dumps(items, indent=2) + "\n").encode("utf-8"))
+
+
 def _abort_merge_safely(library_root: Path) -> None:
     if _has_merge_head(library_root):
         _run_git(library_root, ["merge", "--abort"], check=False)
+    _write_pending_delete_edit_conflicts(library_root, [])
+
+
+def _is_push_non_fast_forward(detail: str) -> bool:
+    lower = detail.lower()
+    return (
+        "non-fast-forward" in lower
+        or "fetch first" in lower
+        or "[rejected]" in lower
+        or "rejected" in lower
+    )
+
+
+def _format_push_failure(push_err: str, offline_prefix: str) -> tuple[bool, str]:
+    if _is_push_non_fast_forward(push_err):
+        return False, "Remote has newer commits — click Sync Now again to merge."
+    return True, f"{offline_prefix}: {push_err}"
 
 
 def _push_branch(library_root: Path, branch: str, *, set_upstream: bool = False) -> tuple[bool, str]:
@@ -480,7 +697,7 @@ def _push_branch(library_root: Path, branch: str, *, set_upstream: bool = False)
     args.extend(["origin", branch])
     proc = _run_git(library_root, args, check=False)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
+        detail = _redact_git_text((proc.stderr or proc.stdout).strip())
         return False, detail
     return True, ""
 
@@ -573,8 +790,13 @@ def _orchestrate_merge_conflicts(
         _auto_resolve_gitignore_conflict(root)
         stages_map.pop(".gitignore", None)
 
+    if COURSES_REL_PATH in stages_map:
+        _auto_resolve_courses_conflict(root)
+        stages_map.pop(COURSES_REL_PATH, None)
+
+    manifest_delete_edits: list[dict[str, Any]] = []
     if MANIFEST_REL_PATH in stages_map:
-        _auto_resolve_manifest_conflict(root)
+        manifest_delete_edits = _auto_resolve_manifest_conflict(root)
         stages_map.pop(MANIFEST_REL_PATH, None)
 
     auto_merged_pdfs: list[str] = []
@@ -614,6 +836,23 @@ def _orchestrate_merge_conflicts(
 
         conflicts.append(_build_conflict_descriptor(root, rel_path, stages))
 
+    conflict_paths = {c.path for c in conflicts}
+    pending_manifest_conflicts: list[dict[str, Any]] = []
+    for item in manifest_delete_edits:
+        c_path = str(item.get("path") or "")
+        if c_path and c_path not in conflict_paths:
+            conflicts.append(
+                SyncConflict(
+                    path=c_path,
+                    kind="delete_edit",
+                    message=str(item.get("message") or f"File '{c_path}' has a delete vs edit conflict."),
+                )
+            )
+            conflict_paths.add(c_path)
+            pending_manifest_conflicts.append(item)
+
+    _write_pending_delete_edit_conflicts(root, pending_manifest_conflicts)
+
     if conflicts:
         return SyncResult(
             committed=committed,
@@ -632,18 +871,18 @@ def _orchestrate_merge_conflicts(
     )
     _run_git(root, ["commit", "-m", merge_msg])
     pushed, push_err = _push_branch(root, branch, set_upstream=True)
+    if pushed:
+        offline, message = False, "Synced and pushed merged updates."
+    else:
+        offline, message = _format_push_failure(push_err, "Merged locally; push pending (offline)")
     return SyncResult(
         committed=True,
         pushed=pushed,
-        offline=not pushed,
+        offline=offline,
         auto_merged_pdfs=auto_merged_pdfs,
         conflicts=[],
         oversized_warnings=oversized_warnings,
-        message=(
-            "Synced and pushed merged updates."
-            if pushed
-            else f"Merged locally; push pending (offline): {push_err}"
-        ),
+        message=message,
     )
 
 
@@ -653,10 +892,23 @@ def get_active_conflicts(library_root: Path) -> list[SyncConflict]:
     if not _has_merge_head(root):
         return []
     stages_map = _list_unmerged_stages(root)
-    return [
+    conflicts = [
         _build_conflict_descriptor(root, rel_path, stages_map[rel_path])
         for rel_path in sorted(stages_map.keys())
     ]
+    seen_paths = {c.path for c in conflicts}
+    for item in _read_pending_delete_edit_conflicts(root):
+        c_path = str(item.get("path") or "")
+        if c_path and c_path not in seen_paths:
+            conflicts.append(
+                SyncConflict(
+                    path=c_path,
+                    kind="delete_edit",
+                    message=str(item.get("message") or f"File '{c_path}' has a delete vs edit conflict."),
+                )
+            )
+            seen_paths.add(c_path)
+    return conflicts
 
 
 def sync_library(
@@ -664,6 +916,7 @@ def sync_library(
     device_name: str,
     branch: str = "main",
     max_file_size_bytes: int | None = None,
+    preserve_missing_keys: set[str] | None = None,
 ) -> SyncResult:
     """Reconcile workspace, commit allowed changes under size guard, fetch, merge, and push."""
     clean_branch = _validate_branch_name(branch)
@@ -687,7 +940,7 @@ def sync_library(
         if initial_pull is not None:
             return initial_pull
 
-    _reconcile_manifest_if_present(root)
+    _reconcile_manifest_if_present(root, preserve_missing_keys=preserve_missing_keys)
     oversized_warnings = _scan_and_stage_allowed_files(root, size_limit)
 
     staged_count = _staged_change_count(root)
@@ -707,7 +960,7 @@ def sync_library(
 
     fetch_proc = _run_git(root, ["fetch", "origin"], check=False)
     if fetch_proc.returncode != 0:
-        detail = (fetch_proc.stderr or fetch_proc.stdout).strip()
+        detail = _redact_git_text((fetch_proc.stderr or fetch_proc.stdout).strip())
         return SyncResult(
             committed=committed,
             pushed=False,
@@ -727,12 +980,16 @@ def sync_library(
                 message="Nothing to sync yet.",
             )
         pushed, push_err = _push_branch(root, clean_branch, set_upstream=True)
+        if pushed:
+            offline, message = False, "Synced and pushed initial branch."
+        else:
+            offline, message = _format_push_failure(push_err, "Push failed (offline)")
         return SyncResult(
             committed=committed,
             pushed=pushed,
-            offline=not pushed,
+            offline=offline,
             oversized_warnings=oversized_warnings,
-            message="Synced and pushed initial branch." if pushed else f"Push failed (offline): {push_err}",
+            message=message,
         )
 
     merge_args = ["merge", "--no-edit"]
@@ -743,13 +1000,13 @@ def sync_library(
 
     merge_proc = _run_git(root, merge_args, check=False)
     if merge_proc.returncode != 0:
+        detail = _redact_git_text((merge_proc.stderr or merge_proc.stdout).strip())
+        if _is_git_lock_error(detail):
+            locked = _extract_locked_path_from_stderr(root, detail) or root
+            _abort_merge_safely(root)
+            raise FileLockedError(locked)
         unmerged = _list_unmerged_stages(root)
         if not unmerged:
-            detail = (merge_proc.stderr or merge_proc.stdout).strip()
-            if _is_git_lock_error(detail):
-                locked = _extract_locked_path_from_stderr(root, detail) or root
-                _abort_merge_safely(root)
-                raise FileLockedError(locked)
             raise GitSyncError(f"git merge failed: {detail}")
         return _orchestrate_merge_conflicts(
             root, device_name, clean_branch, committed, oversized_warnings
@@ -760,14 +1017,14 @@ def sync_library(
     offline = False
     if ahead > 0:
         pushed, push_err = _push_branch(root, clean_branch, set_upstream=True)
-        offline = not pushed
-        if offline:
+        if not pushed:
+            offline, message = _format_push_failure(push_err, "Merged locally; push pending (offline)")
             return SyncResult(
                 committed=committed,
                 pushed=False,
-                offline=True,
+                offline=offline,
                 oversized_warnings=oversized_warnings,
-                message=f"Merged locally; push pending (offline): {push_err}",
+                message=message,
             )
 
     return SyncResult(
@@ -783,11 +1040,11 @@ def _update_manifest_for_delete_edit_resolution(
     library_root: Path,
     rel_posix: str,
     keep_file: bool,
-) -> None:
+) -> bool:
     root = Path(library_root).resolve()
     manifest_file = root / MANIFEST_REL_PATH
     if not manifest_file.exists():
-        return
+        return False
 
     entries = load_manifest(root)
     ts = _utc_now_iso()
@@ -810,6 +1067,7 @@ def _update_manifest_for_delete_edit_resolution(
     if changed:
         save_manifest(root, entries)
         _run_git(root, ["add", "--", MANIFEST_REL_PATH])
+    return changed
 
 
 def _choose_remote_sibling_path(target: Path) -> Path:
@@ -876,10 +1134,38 @@ def resolve_sync_conflict(
 
     stages_map = _list_unmerged_stages(root)
     stages = stages_map.get(rel_posix)
-    if not stages:
-        raise ValueError(f"Path is not an active conflict: {rel_posix}")
-
     target = ensure_within_root(root, Path(rel_posix))
+
+    if not stages:
+        pending_items = _read_pending_delete_edit_conflicts(root)
+        matched_idx = next(
+            (idx for idx, item in enumerate(pending_items) if str(item.get("path") or "") == rel_posix),
+            None,
+        )
+        if matched_idx is None:
+            raise ValueError(f"Path is not an active conflict: {rel_posix}")
+        if choice == "merge":
+            raise ValueError(f"Annotation merge is only valid for two-sided PDF conflicts: {rel_posix}")
+        item = pending_items.pop(matched_idx)
+        deleted_by = str(item.get("deleted_by") or "")
+        confirm_delete = (choice == "local" and deleted_by == "local") or (
+            choice == "remote" and deleted_by == "remote"
+        )
+        if confirm_delete:
+            if target.exists():
+                try:
+                    target.unlink()
+                except PermissionError as exc:
+                    raise FileLockedError(target) from exc
+            _run_git(root, ["rm", "-f", "--ignore-unmatch", "--", rel_posix])
+            _update_manifest_for_delete_edit_resolution(root, rel_posix, keep_file=False)
+        else:
+            if target.exists():
+                _run_git(root, ["add", "--", rel_posix])
+            _update_manifest_for_delete_edit_resolution(root, rel_posix, keep_file=True)
+        _write_pending_delete_edit_conflicts(root, pending_items)
+        return
+
     has_local = 2 in stages
     has_remote = 3 in stages
 
@@ -932,6 +1218,14 @@ def resolve_sync_conflict(
         atomic_write_bytes(target, local_bytes)
         atomic_write_bytes(remote_copy, remote_bytes)
         _run_git(root, ["add", "--", rel_posix, remote_copy_rel])
+    elif not has_local and not has_remote:
+        if target.exists():
+            try:
+                target.unlink()
+            except PermissionError as exc:
+                raise FileLockedError(target) from exc
+        _run_git(root, ["rm", "-f", "--ignore-unmatch", "--", rel_posix])
+        _update_manifest_for_delete_edit_resolution(root, rel_posix, keep_file=False)
     else:
         surviving_spec = f":2:{rel_posix}" if has_local else f":3:{rel_posix}"
         surviving_bytes = _read_git_blob(root, surviving_spec)
@@ -964,6 +1258,7 @@ def complete_merge_and_push(
     if _has_merge_head(root):
         _run_git(root, ["commit", "-m", f"{device_name}: resolved sync conflicts"])
         committed = True
+    _write_pending_delete_edit_conflicts(root, [])
 
     if not _has_remote(root, "origin"):
         return SyncResult(
@@ -974,12 +1269,16 @@ def complete_merge_and_push(
         )
 
     pushed, push_err = _push_branch(root, clean_branch, set_upstream=True)
+    if pushed:
+        offline, message = False, "Conflict resolution committed and pushed."
+    else:
+        offline, message = _format_push_failure(push_err, "Committed locally; push pending (offline)")
     return SyncResult(
         committed=committed,
         pushed=pushed,
-        offline=not pushed,
+        offline=offline,
         conflicts=[],
-        message="Conflict resolution committed and pushed." if pushed else f"Committed locally; push pending (offline): {push_err}",
+        message=message,
     )
 
 
@@ -1062,6 +1361,27 @@ def extract_version_to_temp(
     return temp_path
 
 
+def update_index_for_case_rename(library_root: Path, old_folder: str, new_folder: str) -> None:
+    """Update Git index path casing after a Windows NTFS case-only folder rename."""
+    root = Path(library_root).resolve()
+    if not (root / ".git").exists() or _has_merge_head(root):
+        return
+    tracked = _list_nul_paths(root, ["ls-files", "-z", "--", old_folder])
+    if not tracked:
+        return
+    old_prefix = f"{old_folder}/"
+    new_paths: list[str] = []
+    for rel in tracked:
+        if rel.lower().startswith(old_prefix.lower()):
+            new_paths.append(f"{new_folder}/{rel[len(old_prefix):]}")
+        elif rel.lower() == old_folder.lower():
+            new_paths.append(new_folder)
+    for idx in range(0, len(tracked), _STAGE_BATCH_SIZE):
+        _run_git(root, ["rm", "--cached", "-q", "--ignore-unmatch", "--", *tracked[idx : idx + _STAGE_BATCH_SIZE]])
+    if new_paths:
+        _stage_paths_in_batches(root, new_paths)
+
+
 def restore_file_version(
     library_root: Path,
     commit_sha: str,
@@ -1070,14 +1390,33 @@ def restore_file_version(
 ) -> str:
     """Restore a file's bytes from `commit_sha` via atomic write and create a new commit."""
     root = Path(library_root).resolve()
+    if _has_merge_head(root):
+        raise GitSyncError("Finish or resolve the active merge before restoring a file version.")
+
     full_sha, rel_posix, blob = _read_commit_file_blob(root, commit_sha, relative_path)
 
     target = ensure_within_root(root, Path(rel_posix))
     atomic_write_bytes(target, blob)
     _run_git(root, ["add", "--", rel_posix])
-    _update_manifest_for_delete_edit_resolution(root, rel_posix, keep_file=True)
+    manifest_updated = _update_manifest_for_delete_edit_resolution(root, rel_posix, keep_file=True)
 
-    if _staged_change_count(root) > 0:
-        _run_git(root, ["commit", "-m", f"{device_name}: restored {rel_posix} from {full_sha[:7]}"])
+    commit_paths = [rel_posix]
+    if manifest_updated:
+        commit_paths.append(MANIFEST_REL_PATH)
+    staged_for_restore = _list_nul_paths(
+        root,
+        ["diff", "--cached", "--name-only", "-z", "--", *commit_paths],
+    )
+    if staged_for_restore:
+        _run_git(
+            root,
+            [
+                "commit",
+                "-m",
+                f"{device_name}: restored {rel_posix} from {full_sha[:7]}",
+                "--",
+                *staged_for_restore,
+            ],
+        )
 
     return _run_git(root, ["rev-parse", "HEAD"]).stdout.strip()

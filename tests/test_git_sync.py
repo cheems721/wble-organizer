@@ -16,6 +16,11 @@ from pypdf.generic import ArrayObject, DecodedStreamObject, FloatObject, NameObj
 from wble_organizer import git_sync
 from wble_organizer.git_sync import (
     MAX_FILE_SIZE_BYTES,
+    GitSyncError,
+    _extract_locked_path_from_stderr,
+    _run_git,
+    _validate_branch_name,
+    _validate_remote_url,
     complete_merge_and_push,
     extract_version_to_temp,
     get_active_conflicts,
@@ -26,9 +31,17 @@ from wble_organizer.git_sync import (
     restore_file_version,
     sync_library,
 )
-from wble_organizer.manifest import load_manifest, save_manifest
-from wble_organizer.models import FileLockedError, ManifestEntry
+from wble_organizer.manifest import load_courses, load_manifest, save_courses, save_manifest
+from wble_organizer.models import Course, FileLockedError, ManifestEntry
 from wble_organizer.paths import sha256_file
+
+
+@pytest.fixture(autouse=True)
+def _isolated_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty_cfg = tmp_path / ".gitconfig_isolated"
+    empty_cfg.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_cfg))
 
 
 def _init_bare_remote(path: Path) -> Path:
@@ -640,4 +653,272 @@ def test_flag_injection_guards_and_delete_edit_confirm_delete(tmp_path: Path) ->
         extract_version_to_temp(pc, "--help", rel)
     with pytest.raises(ValueError):
         restore_file_version(pc, "--help", rel, "PC")
+
+
+def test_courses_json_3way_auto_merge_and_pending_restore_preservation(tmp_path: Path) -> None:
+    remote = _init_bare_remote(tmp_path / "remote.git")
+    laptop = tmp_path / "laptop"
+    pc = tmp_path / "pc"
+    init_library_repo(laptop, remote_url=str(remote))
+    init_library_repo(pc, remote_url=str(remote))
+
+    base_courses = [
+        Course("1", "UECM1723 Math", "UECM1723 Math", True),
+        Course("2", "LIBRARY PROG", "LIBRARY PROG", False),
+    ]
+    save_courses(laptop, base_courses)
+    assert sync_library(laptop, "Laptop").pushed is True
+    sync_library(pc, "PC")
+
+    # Laptop renames course 1 folder & discovers course 3
+    save_courses(
+        laptop,
+        [
+            Course("1", "UECM1723 Math", "UECM1723 Custom", True),
+            Course("2", "LIBRARY PROG", "LIBRARY PROG", False),
+            Course("3", "UEME4253 Project", "UEME4253 Project", True),
+        ],
+    )
+    assert sync_library(laptop, "Laptop").pushed is True
+
+    # PC toggles course 1 enabled=False, enables course 2, and discovers course 4
+    save_courses(
+        pc,
+        [
+            Course("1", "UECM1723 Math", "UECM1723 Math", False),
+            Course("2", "LIBRARY PROG", "LIBRARY PROG", True),
+            Course("4", "MPU3102 Ethics", "MPU3102 Ethics", True),
+        ],
+    )
+    res_pc = sync_library(pc, "PC")
+    assert res_pc.conflicts == []
+    assert res_pc.pushed is True
+
+    merged = {c.course_id: c for c in load_courses(pc)}
+    assert set(merged.keys()) == {"1", "2", "3", "4"}
+    assert merged["1"].folder_name == "UECM1723 Custom"
+    assert merged["1"].enabled is False
+    assert merged["2"].enabled is True
+
+    # sync_library must preserve pending_restores without re-tombstoning missing file
+    import json
+
+    missing_rel = "UECM1723 Custom/Lecture/ToRedownload.pdf"
+    dummy = pc / missing_rel
+    dummy.parent.mkdir(parents=True, exist_ok=True)
+    dummy.write_bytes(b"temp")
+    save_manifest(pc, {"50::": _make_manifest_entry("50", missing_rel, dummy, deleted=False)})
+    dummy.unlink()
+    sync_state = pc / ".wble-organizer" / "local" / "sync_state.json"
+    sync_state.parent.mkdir(parents=True, exist_ok=True)
+    sync_state.write_text(json.dumps({"last_wble_sync_at": None, "pending_restores": ["50::"]}), encoding="utf-8")
+
+    sync_library(pc, "PC")
+    assert load_manifest(pc)["50::"].deleted is False
+
+
+def test_git_lock_before_unmerged_and_stderr_quote_variants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regex handles single-quoted, double-quoted, and unquoted locked paths
+    for sample in (
+        "error: unable to unlink old 'UECM1723/Lecture/Slide 1.pdf': Permission denied",
+        'error: unable to unlink old "UECM1723/Lecture/Slide 1.pdf": Permission denied',
+        "error: unable to unlink old UECM1723/Lecture/Slide 1.pdf: Permission denied",
+        "UECM1723/Lecture/Slide 1.pdf: Permission denied",
+    ):
+        extracted = _extract_locked_path_from_stderr(tmp_path, sample)
+        assert extracted == (tmp_path / "UECM1723" / "Lecture" / "Slide 1.pdf").resolve()
+
+    remote = _init_bare_remote(tmp_path / "remote.git")
+    laptop = tmp_path / "laptop"
+    pc = tmp_path / "pc"
+    init_library_repo(laptop, remote_url=str(remote))
+    init_library_repo(pc, remote_url=str(remote))
+
+    rel_conflict = "UECM1723/Lecture/Conflict.bin"
+    rel_locked = "UECM1723/Lecture/Locked.pdf"
+    (laptop / rel_conflict).parent.mkdir(parents=True, exist_ok=True)
+    (laptop / rel_conflict).write_bytes(b"base")
+    (laptop / rel_locked).write_bytes(b"%PDF-1.4 base")
+    sync_library(laptop, "Laptop")
+    sync_library(pc, "PC")
+
+    (laptop / rel_conflict).write_bytes(b"laptop")
+    (laptop / rel_locked).write_bytes(b"%PDF-1.4 laptop-new")
+    sync_library(laptop, "Laptop")
+
+    (pc / rel_conflict).write_bytes(b"pc")
+
+    real_run_git = git_sync._run_git
+
+    def simulated_locked_merge(library_root, args, **kwargs):
+        proc = real_run_git(library_root, args, **kwargs)
+        if args and args[0] == "merge":
+            # Force stderr containing a lock error even though Conflict.bin also left unmerged stages
+            return subprocess.CompletedProcess(
+                proc.args,
+                1,
+                stdout="",
+                stderr="error: unable to unlink old 'UECM1723/Lecture/Locked.pdf': Permission denied\nCONFLICT (content): Merge conflict in UECM1723/Lecture/Conflict.bin\n",
+            )
+        return proc
+
+    monkeypatch.setattr(git_sync, "_run_git", simulated_locked_merge)
+    with pytest.raises(FileLockedError) as exc_info:
+        sync_library(pc, "PC")
+    assert exc_info.value.path == (pc / rel_locked).resolve()
+    assert not (pc / ".git" / "MERGE_HEAD").exists()
+
+
+def test_git_security_hardening_longpaths_url_branch_and_cred_redaction(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_library_repo(repo)
+    assert _git_output(repo, "config", "--local", "--get", "core.longpaths").strip() == "true"
+
+    for bad_remote in (
+        "ext::sh -c calc",
+        "fd::17",
+        "http://github.com/user/repo.git",
+        "\\\\server\\share\\repo.git",
+        "//server/share/repo.git",
+        "file://remotehost/share/repo.git",
+        "https://user:secret@github.com/user/repo.git",
+        "https://token@github.com/user/repo.git",
+        "ssh://user:secret@github.com/user/repo.git",
+        "C:relative_remote.git",
+    ):
+        with pytest.raises(ValueError):
+            _validate_remote_url(bad_remote)
+
+    for good_remote in (
+        "https://github.com/user/repo.git",
+        "ssh://git@github.com/user/repo.git",
+        "git@github.com:user/repo.git",
+        "file:///C:/repos/bare.git",
+        str(tmp_path / "local.git"),
+    ):
+        assert _validate_remote_url(good_remote)
+
+    for bad_branch in ("+main", "main@{0}", "feat//bad", "/leading", "trailing/", "bad.lock", "bad."):
+        with pytest.raises(ValueError):
+            _validate_branch_name(bad_branch)
+
+    with pytest.raises(GitSyncError) as exc_info:
+        _run_git(repo, ["ls-remote", "https://user:supersecret@127.0.0.1:1/nonexistent.git"])
+    assert "supersecret" not in str(exc_info.value)
+    assert "://***@" in str(exc_info.value)
+
+
+def test_restore_guard_rename_conflict_manifest_delete_edit_and_non_ff_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = _init_bare_remote(tmp_path / "remote.git")
+    laptop = tmp_path / "laptop"
+    pc = tmp_path / "pc"
+    init_library_repo(laptop, remote_url=str(remote))
+    init_library_repo(pc, remote_url=str(remote))
+
+    # 1. Stage-1-only rename/rename conflict
+    old_rel = "UECM1723/Lecture/OldName.bin"
+    (laptop / old_rel).parent.mkdir(parents=True, exist_ok=True)
+    (laptop / old_rel).write_bytes(b"shared-content-identical-for-rename-detection-12345")
+    sync_library(laptop, "Laptop")
+    sync_library(pc, "PC")
+
+    v1_sha = get_history(pc, limit=5)[0].sha
+
+    # Also test restore_file_version scoped commit (unrelated staged file stays staged!)
+    unrelated = pc / "UECM1723" / "Lecture" / "Unrelated.txt"
+    unrelated.write_text("keep staged", encoding="utf-8")
+    _run_git(pc, ["add", "--", "UECM1723/Lecture/Unrelated.txt"])
+    (pc / old_rel).write_bytes(b"modified-locally")
+    _run_git(pc, ["add", "--", old_rel])
+    _run_git(pc, ["commit", "-m", "modify old", "--", old_rel])
+    restored_sha = restore_file_version(pc, v1_sha, old_rel, "PC")
+    committed_files = _git_output(pc, "diff-tree", "--no-commit-id", "--name-only", "-r", restored_sha).splitlines()
+    assert committed_files == [old_rel]
+    assert "UECM1723/Lecture/Unrelated.txt" in _git_output(pc, "diff", "--cached", "--name-only").splitlines()
+    _run_git(pc, ["reset", "HEAD", "--", "UECM1723/Lecture/Unrelated.txt"])
+    unrelated.unlink()
+
+    # Rename differently on Laptop vs PC -> stage-1-only conflict on OldName.bin
+    (laptop / old_rel).rename(laptop / "UECM1723/Lecture/LaptopNamed.bin")
+    sync_library(laptop, "Laptop")
+
+    (pc / old_rel).rename(pc / "UECM1723/Lecture/PcNamed.bin")
+    res_rename = sync_library(pc, "PC")
+    by_path_rename = {c.path: c for c in res_rename.conflicts}
+    assert old_rel in by_path_rename
+    assert "renamed" in by_path_rename[old_rel].message.lower()
+
+    # restore_file_version is blocked while MERGE_HEAD exists
+    with pytest.raises(GitSyncError, match="active merge"):
+        restore_file_version(pc, v1_sha, old_rel, "PC")
+
+    for conflict in res_rename.conflicts:
+        resolve_sync_conflict(pc, conflict.path, "both")
+    assert get_active_conflicts(pc) == []
+    done_rename = complete_merge_and_push(pc, "PC")
+    assert done_rename.pushed is True
+    assert not (pc / old_rel).exists()
+    assert (pc / "UECM1723/Lecture/LaptopNamed.bin").exists()
+    assert (pc / "UECM1723/Lecture/PcNamed.bin").exists()
+
+    # 2. Manifest delete_edit_conflicts surfaced when not in path-level stages
+    sync_library(laptop, "Laptop")
+    rel_m = "UECM1723/Others/Tracked.pdf"
+    (laptop / rel_m).parent.mkdir(parents=True, exist_ok=True)
+    (laptop / rel_m).write_bytes(_build_pdf_bytes(["Tracked"]))
+    save_manifest(laptop, {"77::": _make_manifest_entry("77", rel_m, laptop / rel_m)})
+    sync_library(laptop, "Laptop")
+    sync_library(pc, "PC")
+
+    # Laptop deletes Tracked.pdf; PC moves & edits it into Lecture/Tracked.pdf -> manifest conflict
+    (laptop / rel_m).unlink()
+    sync_library(laptop, "Laptop")
+
+    moved_m = "UECM1723/Lecture/Tracked.pdf"
+    (pc / moved_m).parent.mkdir(parents=True, exist_ok=True)
+    (pc / rel_m).unlink()
+    (pc / moved_m).write_bytes(_build_pdf_bytes(["Tracked Edited"]))
+    m_pc = load_manifest(pc)
+    m_pc["77::"].relative_path = moved_m
+    m_pc["77::"].category = "Lecture"
+    m_pc["77::"].user_moved = True
+    m_pc["77::"].updated_at = "2026-12-16T05:00:00Z"
+    save_manifest(pc, m_pc)
+
+    res_del_edit = sync_library(pc, "PC")
+    assert any(c.kind == "delete_edit" for c in res_del_edit.conflicts)
+    active_c = get_active_conflicts(pc)
+    assert active_c
+    for c in active_c:
+        resolve_sync_conflict(pc, c.path, "local")
+    assert get_active_conflicts(pc) == []
+    assert complete_merge_and_push(pc, "PC").pushed is True
+
+    # 3. Non-fast-forward push rejection sets offline=False with actionable message
+    sync_library(laptop, "Laptop")
+    (laptop / "UECM1723/Lecture/Ahead.txt").write_text("ahead", encoding="utf-8")
+    sync_library(laptop, "Laptop")
+    (pc / "UECM1723/Lecture/PcChange.txt").write_text("pc", encoding="utf-8")
+
+    # Force push rejection by patching _push_branch to simulate race between fetch and push
+    monkeypatch.setattr(
+        git_sync,
+        "_push_branch",
+        lambda *_a, **_kw: (False, "! [rejected] main -> main (non-fast-forward)\nerror: failed to push some refs"),
+    )
+    res_rej = sync_library(pc, "PC")
+    assert res_rej.pushed is False
+    assert res_rej.offline is False
+    assert "Remote has newer commits" in res_rej.message
+
+    res_complete_rej = complete_merge_and_push(pc, "PC")
+    assert res_complete_rej.pushed is False
+    assert res_complete_rej.offline is False
+    assert "Remote has newer commits" in res_complete_rej.message
 
