@@ -12,6 +12,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import FreeText, Highlight, Popup, Text
 from pypdf.generic import (
     ArrayObject,
+    BooleanObject,
     DecodedStreamObject,
     DictionaryObject,
     FloatObject,
@@ -594,3 +595,52 @@ def test_backups_written_before_locked_output_error_and_invalid_choice(tmp_path:
     assert exc_info.value.path == out_path
     assert out_path.read_bytes() == local
     assert len(list(backup_dir.rglob("*.pdf"))) == 2
+
+
+def test_popup_open_boolean_object_toggle_and_omitted_open(tmp_path: Path) -> None:
+    def init_base(writer: PdfWriter) -> None:
+        _add_text_with_popup(
+            writer,
+            0,
+            (100, 600, 124, 624),
+            (130, 560, 280, 650),
+            "Sticky note",
+            nm="nm-pop-open",
+        )
+
+    base = _build_pdf(["Page 0"], annotate_fn=init_base)
+
+    # Omitting /Open (defaults to false per PDF spec) vs explicit BooleanObject(False) must not trigger false edit
+    w_omitted = _clone_writer(base)
+    omitted_popup = w_omitted.pages[0]["/Annots"][1].get_object()
+    omitted_popup.pop(NameObject("/Open"), None)
+    local_omitted = _finish_writer(w_omitted)
+
+    res_same = analyze_pdf_merge(base, local_omitted, base)
+    assert res_same.conflicts == []
+    assert res_same.auto_merged_count == 0
+
+    # Remote toggling /Open from BooleanObject(False) -> BooleanObject(True) must be detected & merged
+    w_open_true = _clone_writer(base)
+    remote_popup = w_open_true.pages[0]["/Annots"][1].get_object()
+    remote_popup[NameObject("/Open")] = BooleanObject(True)
+    remote_open = _finish_writer(w_open_true)
+
+    res_toggle = analyze_pdf_merge(base, base, remote_open)
+    assert res_toggle.conflicts == []
+    assert res_toggle.auto_merged_count == 1
+
+    out_path = tmp_path / "open_toggled.pdf"
+    apply_pdf_merge(base, remote_open, res_toggle, {}, out_path, tmp_path / "backups")
+    merged_popup = _page_annots(out_path, 0)[1]
+    assert merged_popup["/Subtype"] == "/Popup"
+    assert merged_popup["/Open"].value is True
+
+    # Local editing /Text contents while remote toggles /Popup /Open must surface an edit conflict
+    w_local_edit = _clone_writer(base)
+    w_local_edit.pages[0]["/Annots"][0].get_object()[NameObject("/Contents")] = TextStringObject("Local text edit")
+    local_edit = _finish_writer(w_local_edit)
+
+    res_conflict = analyze_pdf_merge(base, local_edit, remote_open)
+    assert len(res_conflict.conflicts) == 1
+    assert res_conflict.conflicts[0].kind == "edit"

@@ -14,6 +14,7 @@ from typing import Any
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
     ArrayObject,
+    BooleanObject,
     DictionaryObject,
     IndirectObject,
     NameObject,
@@ -53,6 +54,15 @@ def _pdf_text(obj: Any) -> str:
     if isinstance(val, (bytes, bytearray)):
         return bytes(val).decode("utf-8", errors="replace")
     return str(val)
+
+
+def _pdf_bool(obj: Any, default: bool = False) -> bool:
+    val = _resolve(obj)
+    if val is None:
+        return default
+    if isinstance(val, BooleanObject):
+        return bool(val.value)
+    return bool(val)
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
@@ -212,7 +222,7 @@ def _compute_payload_hash(
     if popup_obj is not None:
         popup_payload = {
             "contents": _pdf_text(popup_obj.get("/Contents")).replace("\r\n", "\n").strip(),
-            "open": bool(_resolve(popup_obj.get("/Open"))) if "/Open" in popup_obj else False,
+            "open": _pdf_bool(popup_obj.get("/Open"), default=False),
             "rect": [round(v, 1) for v in _normalize_rect(popup_obj.get("/Rect"))],
         }
     return _sha256_json(
