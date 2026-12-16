@@ -5,6 +5,7 @@ __pycache__/
 .superpowers/
 dist/
 build/
+*.spec
 *.egg-info/
 Course_*.html
 Course_*_files/

@@ -10,9 +10,19 @@ import webview
 from wble_organizer.api import OrganizerApi, default_webview_profile_dir
 
 
+def _resolve_ui_index() -> Path:
+    """Locate index.html both in editable/source installs and PyInstaller onefile bundles."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "wble_organizer" / "ui" / "index.html"
+        if bundled.is_file():
+            return bundled
+    return Path(__file__).resolve().parent / "ui" / "index.html"
+
+
 def main() -> int:
     """Launch the WBLE Organizer desktop dashboard on a single pywebview event loop."""
-    ui_index = Path(__file__).resolve().parent / "ui" / "index.html"
+    ui_index = _resolve_ui_index()
     if not ui_index.is_file():
         raise FileNotFoundError(f"Dashboard UI entry file is missing: {ui_index}")
 
@@ -27,7 +37,7 @@ def main() -> int:
         width=1200,
         height=800,
         min_size=(920, 620),
-        background_color="#F6F7FB",
+        background_color="#F8FAFC",
         text_select=True,
     )
     if window is None:
