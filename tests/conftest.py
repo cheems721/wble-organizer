@@ -21,3 +21,25 @@ def sample_course_html_paths() -> list[Path]:
     if not paths:
         pytest.skip("Sample Course_*.html fixtures are not present in workspace root")
     return paths
+
+
+def _read_sample_course_html(pattern: str) -> str:
+    matches = sorted(REPO_ROOT.glob(pattern))
+    if not matches:
+        pytest.skip(f"Sample fixture matching {pattern!r} is not present in workspace root")
+    return matches[0].read_text(encoding="utf-8", errors="replace")
+
+
+@pytest.fixture
+def sample_uecm_html() -> str:
+    return _read_sample_course_html("Course_ UECM1723*.html")
+
+
+@pytest.fixture
+def sample_ueme_html() -> str:
+    return _read_sample_course_html("Course_ UEME4253*.html")
+
+
+@pytest.fixture
+def sample_mpu_html() -> str:
+    return _read_sample_course_html("Course_ MPU3102*.html")
