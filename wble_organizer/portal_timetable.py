@@ -73,10 +73,16 @@ _MONTHS: dict[str, int] = {
     "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
     "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
 }
+_AMPM_PATTERN = r"(?:a\.?\s*m\.?|p\.?\s*m\.?)"
+_TIME_TOKEN_PATTERN = rf"(?:\d{{1,2}}[:.]\d{{2}}\s*{_AMPM_PATTERN}?|\d{{4}}|\d{{1,2}}\s*{_AMPM_PATTERN})"
 _TIME_RANGE_RE = re.compile(
-    r"(\d{1,2}[:.]\d{2}\s*(?:AM|PM|am|pm)?)\s*[-–to]+\s*(\d{1,2}[:.]\d{2}\s*(?:AM|PM|am|pm)?)"
+    rf"\b({_TIME_TOKEN_PATTERN})\s*(?:[-–—]|\bto\b)\s*({_TIME_TOKEN_PATTERN})\b",
+    re.IGNORECASE,
 )
-_TIME_SINGLE_RE = re.compile(r"(\d{1,2}(?:[:.]\d{2})?\s*(?:AM|PM|am|pm))")
+_TIME_SINGLE_RE = re.compile(
+    rf"\b(\d{{1,2}}(?:[:.]\d{{2}})?\s*{_AMPM_PATTERN})\b",
+    re.IGNORECASE,
+)
 _DATE_DMY_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b")
 _DATE_YMD_RE = re.compile(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
 _DATE_WORD_RE = re.compile(
@@ -97,13 +103,33 @@ def _norm(text: str) -> str:
 
 
 def _parse_time_24(raw: str, fallback_ampm: str = "") -> str:
-    text = (raw or "").strip().lower().replace(".", ":")
-    m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$", text)
-    if not m:
+    text = (raw or "").strip().lower().replace(".", "")
+    text = re.sub(r"\s+", " ", text)
+    # 4-digit 24-hour format (e.g. 0900, 1430)
+    m4 = re.match(r"^(\d{2})(\d{2})$", text)
+    if m4:
+        hour, minute = int(m4.group(1)), int(m4.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return f"{hour:02d}:{minute:02d}"
         return ""
+    text = text.replace(" ", "")
+    m = re.match(r"^(\d{1,2})(?::(\d{2}))?(am|pm)?$", text)
+    if not m:
+        # Handle dot-separated time after stripping dots above by retrying from original
+        orig = (raw or "").strip().lower()
+        orig = re.sub(r"a\.?\s*m\.?", "am", orig)
+        orig = re.sub(r"p\.?\s*m\.?", "pm", orig)
+        orig = orig.replace(".", ":").replace(" ", "")
+        m = re.match(r"^(\d{1,2})(?::(\d{2}))?(am|pm)?$", orig)
+        if not m:
+            return ""
     hour = int(m.group(1))
     minute = int(m.group(2) or "0")
-    ampm = m.group(3) or fallback_ampm.lower()
+    ampm = m.group(3) or re.sub(r"[^ap]", "", (fallback_ampm or "").lower())
+    if ampm == "a":
+        ampm = "am"
+    elif ampm == "p":
+        ampm = "pm"
     if not (0 <= minute <= 59):
         return ""
     if ampm == "pm" and 1 <= hour <= 11:
@@ -119,7 +145,7 @@ def _parse_time_range(raw: str) -> tuple[str, str]:
     rng = _TIME_RANGE_RE.search(raw or "")
     if rng:
         s_raw, e_raw = rng.group(1).strip(), rng.group(2).strip()
-        ampm_m = re.search(r"(am|pm)$", e_raw, re.IGNORECASE)
+        ampm_m = re.search(rf"({_AMPM_PATTERN})$", e_raw, re.IGNORECASE)
         fallback = ampm_m.group(1) if ampm_m else ""
         return _parse_time_24(s_raw, fallback), _parse_time_24(e_raw)
     single = _TIME_SINGLE_RE.search(raw or "")
@@ -203,22 +229,93 @@ def _fetch_portal_page_following_frames(client: httpx.Client, url: str) -> str:
     return html
 
 
+def _direct_table_rows(table: Any) -> list[Any]:
+    """Return only direct `<tr>` rows belonging to `table` without descending into nested tables."""
+    rows: list[Any] = []
+    for child in table.children:
+        tag_name = getattr(child, "name", None)
+        if not tag_name:
+            continue
+        low = tag_name.lower()
+        if low == "tr":
+            rows.append(child)
+        elif low in ("thead", "tbody", "tfoot"):
+            for sub in child.children:
+                if (getattr(sub, "name", None) or "").lower() == "tr":
+                    rows.append(sub)
+    return rows
+
+
+def _expand_table_matrix(rows: list[Any]) -> list[list[str]]:
+    """Expand `rowspan` and `colspan` cells into a rectangular matrix of normalized cell strings."""
+    matrix: list[list[str]] = []
+    pending_spans: dict[tuple[int, int], str] = {}
+    for r_idx, tr in enumerate(rows):
+        row_vals: list[str] = []
+        col = 0
+        cells = [
+            child
+            for child in tr.children
+            if (getattr(child, "name", None) or "").lower() in ("td", "th")
+        ]
+        for cell in cells:
+            while (r_idx, col) in pending_spans:
+                row_vals.append(pending_spans.pop((r_idx, col)))
+                col += 1
+            text = _norm(cell.get_text(" "))
+            try:
+                colspan = max(1, int(cell.get("colspan") or 1))
+            except (TypeError, ValueError):
+                colspan = 1
+            try:
+                rowspan = max(1, int(cell.get("rowspan") or 1))
+            except (TypeError, ValueError):
+                rowspan = 1
+            for dc in range(colspan):
+                row_vals.append(text)
+                for dr in range(1, rowspan):
+                    pending_spans[(r_idx + dr, col + dc)] = text
+            col += colspan
+        while (r_idx, col) in pending_spans:
+            row_vals.append(pending_spans.pop((r_idx, col)))
+            col += 1
+        matrix.append(row_vals)
+    return matrix
+
+
+def _header_matches(header_text: str, kw: str) -> bool:
+    return re.search(rf"\b{re.escape(kw)}\b", header_text) is not None
+
+
 def _find_col(headers: list[str], *keywords: str) -> int:
     for idx, h in enumerate(headers):
-        if any(kw in h for kw in keywords):
+        if any(_header_matches(h, kw) for kw in keywords):
             return idx
     return -1
 
 
 def _parse_class_header_table(table: Any) -> list[dict[str, Any]]:
-    rows = table.find_all("tr")
+    rows = _direct_table_rows(table)
     if len(rows) < 2:
         return []
-    header_cells = [_norm(c.get_text(" ")).lower() for c in rows[0].find_all(["th", "td"])]
-    day_col = _find_col(header_cells, "day")
-    time_col = _find_col(header_cells, "time")
-    code_col = _find_col(header_cells, "course", "unit", "subject", "code")
-    if day_col < 0 or code_col < 0:
+    matrix = _expand_table_matrix(rows)
+    header_idx = -1
+    day_col = time_col = code_col = -1
+    header_cells: list[str] = []
+    for ri, raw_row in enumerate(matrix[:5]):
+        cand = [c.lower() for c in raw_row]
+        if len({h for h in cand if h}) < 2:
+            continue
+        d_col = _find_col(cand, "day")
+        c_col = _find_col(cand, "course", "unit", "subject", "code")
+        if d_col >= 0 and c_col >= 0 and d_col != c_col:
+            header_idx = ri
+            header_cells = cand
+            day_col = d_col
+            code_col = c_col
+            time_col = _find_col(cand, "time", "slot", "period")
+            break
+    if header_idx < 0:
         return []
     title_col = _find_col(header_cells, "description", "title", "name")
     type_col = _find_col(header_cells, "type", "class", "session")
@@ -226,8 +323,7 @@ def _parse_class_header_table(table: Any) -> list[dict[str, Any]]:
     weeks_col = _find_col(header_cells, "week")
 
     parsed: list[dict[str, Any]] = []
-    for tr in rows[1:]:
-        cells = [_norm(c.get_text(" ")) for c in tr.find_all(["td", "th"])]
+    for cells in matrix[header_idx + 1 :]:
         if len(cells) <= max(day_col, code_col):
             continue
         day = _norm_day(cells[day_col])
@@ -237,7 +333,11 @@ def _parse_class_header_table(table: Any) -> list[dict[str, Any]]:
         code = codes[0]
         raw_time = cells[time_col] if 0 <= time_col < len(cells) else ""
         start_time, end_time = _parse_time_range(raw_time)
-        raw_title = cells[title_col] if 0 <= title_col < len(cells) and title_col != code_col else cells[code_col].replace(code, "").strip(" -:")
+        raw_title = (
+            cells[title_col]
+            if 0 <= title_col < len(cells) and title_col != code_col
+            else cells[code_col].replace(code, "").strip(" -:")
+        )
         raw_type = cells[type_col] if 0 <= type_col < len(cells) and type_col != code_col else ""
         venue = cells[venue_col] if 0 <= venue_col < len(cells) else ""
         weeks = cells[weeks_col] if 0 <= weeks_col < len(cells) else ""
@@ -257,7 +357,7 @@ def _parse_class_header_table(table: Any) -> list[dict[str, Any]]:
 
 
 def _parse_class_grid_table(table: Any) -> list[dict[str, Any]]:
-    rows = table.find_all("tr")
+    rows = _direct_table_rows(table)
     if len(rows) < 2:
         return []
 
@@ -266,7 +366,11 @@ def _parse_class_grid_table(table: Any) -> list[dict[str, Any]]:
     slot_ends: list[str] = []
     header_idx = -1
     for ri, tr in enumerate(rows[:3]):
-        cells = tr.find_all(["th", "td"])
+        cells = [
+            child
+            for child in tr.children
+            if (getattr(child, "name", None) or "").lower() in ("th", "td")
+        ]
         texts = [_norm(c.get_text(" ")) for c in cells]
         hits = 0
         starts: list[str] = []
@@ -288,7 +392,11 @@ def _parse_class_grid_table(table: Any) -> list[dict[str, Any]]:
 
     parsed: list[dict[str, Any]] = []
     for tr in rows[header_idx + 1 :]:
-        cells = tr.find_all(["th", "td"])
+        cells = [
+            child
+            for child in tr.children
+            if (getattr(child, "name", None) or "").lower() in ("th", "td")
+        ]
         if not cells:
             continue
         day = _norm_day(cells[0].get_text(" "))
@@ -338,7 +446,8 @@ def parse_class_timetable_html(html: str) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str, str]] = set()
 
-    for table in soup.find_all("table"):
+    tables = sorted(soup.find_all("table"), key=lambda t: len(t.find_all("table")))
+    for table in tables:
         candidates = _parse_class_header_table(table)
         if not candidates:
             candidates = _parse_class_grid_table(table)
@@ -352,30 +461,75 @@ def parse_class_timetable_html(html: str) -> list[dict[str, Any]]:
     return results
 
 
+def _exam_header_match_count(headers: list[str]) -> int:
+    groups = (
+        ("date",),
+        ("time", "session", "start", "slot"),
+        ("course", "unit", "subject", "code"),
+        ("description", "title", "paper", "name"),
+        ("venue", "hall", "room", "location"),
+        ("seat", "table", "desk"),
+    )
+    if len({h for h in headers if h}) < 2:
+        return 0
+    matched_cols: set[int] = set()
+    matched_texts: set[str] = set()
+    matched_groups = 0
+    for kw_group in groups:
+        for idx, h in enumerate(headers):
+            if not h or idx in matched_cols or h in matched_texts:
+                continue
+            if any(_header_matches(h, kw) for kw in kw_group):
+                matched_cols.add(idx)
+                matched_texts.add(h)
+                matched_groups += 1
+                break
+    return matched_groups
+
+
+def _merge_exam_record(existing: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(existing)
+    for field in ("course_title", "date_raw", "start_time", "end_time", "time_raw", "venue", "seat"):
+        if not merged.get(field) and candidate.get(field):
+            merged[field] = candidate[field]
+    return merged
+
+
 def parse_exam_timetable_html(html: str) -> list[dict[str, Any]]:
-    """Parse UTAR final/main examination timetable HTML tables."""
+    """Parse UTAR final/main examination timetable HTML tables (innermost-first with rowspan expansion)."""
     if not html or not html.strip():
         return []
     soup = BeautifulSoup(html, "html.parser")
-    results: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    ordered_results: list[dict[str, Any]] = []
+    exact_keys: set[tuple[str, str, str]] = set()
 
-    for table in soup.find_all("table"):
-        rows = table.find_all("tr")
+    tables = sorted(soup.find_all("table"), key=lambda t: len(t.find_all("table")))
+    for table in tables:
+        rows = _direct_table_rows(table)
         if not rows:
             continue
-        headers = [_norm(c.get_text(" ")).lower() for c in rows[0].find_all(["th", "td"])]
-        has_header = any(k in " ".join(headers) for k in ("date", "unit", "course", "venue", "seat", "time"))
+        matrix = _expand_table_matrix(rows)
+
+        header_idx = -1
+        headers: list[str] = []
+        for ri, raw_row in enumerate(matrix[:5]):
+            cand = [c.lower() for c in raw_row]
+            if len(cand) >= 2 and _exam_header_match_count(cand) >= 2:
+                header_idx = ri
+                headers = cand
+                break
+
+        has_header = header_idx >= 0
         date_col = _find_col(headers, "date") if has_header else -1
-        time_col = _find_col(headers, "time", "session") if has_header else -1
+        time_col = _find_col(headers, "time", "session", "start", "slot") if has_header else -1
         code_col = _find_col(headers, "course", "unit", "subject", "code") if has_header else -1
         title_col = _find_col(headers, "description", "title", "paper", "name") if has_header else -1
-        venue_col = _find_col(headers, "venue", "hall", "room") if has_header else -1
+        venue_col = _find_col(headers, "venue", "hall", "room", "location") if has_header else -1
         seat_col = _find_col(headers, "seat", "table", "desk") if has_header else -1
 
-        data_rows = rows[1:] if has_header else rows
-        for tr in data_rows:
-            cells = [_norm(c.get_text(" ")) for c in tr.find_all(["td", "th"])]
+        data_rows = matrix[header_idx + 1 :] if has_header else matrix
+        for cells in data_rows:
             if len(cells) < 2:
                 continue
             row_text = " | ".join(cells)
@@ -388,11 +542,24 @@ def parse_exam_timetable_html(html: str) -> list[dict[str, Any]]:
                 continue
             if not date_raw:
                 date_raw = date_iso
-            time_raw = cells[time_col] if 0 <= time_col < len(cells) else ""
-            start_time, end_time = _parse_time_range(time_raw or row_text)
-            if not time_raw:
+
+            time_raw = cells[time_col].strip() if 0 <= time_col < len(cells) else ""
+            start_time, end_time = _parse_time_range(time_raw)
+            if not start_time:
                 m_rng = _TIME_RANGE_RE.search(row_text)
-                time_raw = m_rng.group(0) if m_rng else ""
+                if m_rng:
+                    start_time, end_time = _parse_time_range(m_rng.group(0))
+                    if not time_raw:
+                        time_raw = m_rng.group(0).strip()
+                else:
+                    m_single = _TIME_SINGLE_RE.search(row_text)
+                    if m_single:
+                        start_time, end_time = _parse_time_range(m_single.group(0))
+                        if not time_raw:
+                            time_raw = m_single.group(0).strip()
+            if not time_raw and start_time:
+                time_raw = f"{start_time} - {end_time}" if end_time else start_time
+
             code = codes[0]
             course_title = ""
             if 0 <= title_col < len(cells) and title_col != code_col:
@@ -402,26 +569,40 @@ def parse_exam_timetable_html(html: str) -> list[dict[str, Any]]:
             venue = cells[venue_col] if 0 <= venue_col < len(cells) else ""
             seat = cells[seat_col] if 0 <= seat_col < len(cells) else ""
 
-            key = (code, date_iso, start_time)
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append(
-                {
-                    "course_code": code,
-                    "course_title": course_title,
-                    "date_iso": date_iso,
-                    "date_raw": date_raw,
-                    "start_time": start_time,
-                    "end_time": end_time,
-                    "time_raw": time_raw,
-                    "venue": venue,
-                    "seat": seat,
-                }
-            )
+            candidate = {
+                "course_code": code,
+                "course_title": course_title,
+                "date_iso": date_iso,
+                "date_raw": date_raw,
+                "start_time": start_time,
+                "end_time": end_time,
+                "time_raw": time_raw,
+                "venue": venue,
+                "seat": seat,
+            }
 
-    results.sort(key=lambda r: (r["date_iso"], r["start_time"], r["course_code"]))
-    return results
+            pair_key = (code, date_iso)
+            exact_key = (code, date_iso, start_time)
+            if pair_key in by_key:
+                existing = by_key[pair_key]
+                # Separate entries only if both have distinct non-empty start times
+                if existing["start_time"] and start_time and existing["start_time"] != start_time:
+                    if exact_key not in exact_keys:
+                        exact_keys.add(exact_key)
+                        ordered_results.append(candidate)
+                    continue
+                merged = _merge_exam_record(existing, candidate)
+                idx = ordered_results.index(existing)
+                ordered_results[idx] = merged
+                by_key[pair_key] = merged
+                exact_keys.add((code, date_iso, merged["start_time"]))
+            else:
+                by_key[pair_key] = candidate
+                exact_keys.add(exact_key)
+                ordered_results.append(candidate)
+
+    ordered_results.sort(key=lambda r: (r["date_iso"], r["start_time"], r["course_code"]))
+    return ordered_results
 
 
 def _detect_locked_message(html: str) -> str | None:

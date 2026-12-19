@@ -657,3 +657,105 @@ def test_git_sync_auto_resolves_course_intel_and_timetable(tmp_path: Path) -> No
     tt_after = json.loads((repo / TIMETABLE_REL_PATH).read_text(encoding="utf-8"))
     assert intel_after["1"]["teams_codes"] == ["new999"]
     assert tt_after["classes"][0]["course_code"] == "UECM1723"
+
+
+def test_nested_exam_table_rowspan_and_utar_time_formats() -> None:
+    nested_html = """
+    <html><body>
+      <table class="outer-layout">
+        <tr><td>
+          <table class="inner-exam">
+            <tr><th colspan="6">Final Examination Timetable</th></tr>
+            <tr><th>Date</th><th>Time</th><th>Course Code</th><th>Title</th><th>Venue</th><th>Seat</th></tr>
+            <tr>
+              <td rowspan="2">19/12/2026</td>
+              <td rowspan="2">9.00 a.m. - 11.30 a.m.</td>
+              <td>UALB1003</td>
+              <td>Intro to Law</td>
+              <td>DEWAN TUN DR LING</td>
+              <td>C12</td>
+            </tr>
+            <tr>
+              <td>UALF1003</td>
+              <td>Intro to Finance</td>
+              <td>DEWAN TUN DR LING</td>
+              <td>C14</td>
+            </tr>
+            <tr>
+              <td>21/12/2026</td>
+              <td>2.00 p.m.</td>
+              <td>UEEA1243</td>
+              <td>Circuits</td>
+              <td>KB HALL</td>
+              <td>D03</td>
+            </tr>
+            <tr>
+              <td>22/12/2026</td>
+              <td>0900 - 1130</td>
+              <td>UEEA2543</td>
+              <td>Signals</td>
+              <td>KB213</td>
+              <td>E01</td>
+            </tr>
+            <tr>
+              <td>23/12/2026</td>
+              <td>9am - 11am</td>
+              <td>UECM1723</td>
+              <td>Math Tech</td>
+              <td>KB206</td>
+              <td>A05</td>
+            </tr>
+            <tr>
+              <td>24/12/2026</td>
+              <td>Morning</td>
+              <td>UEME4253</td>
+              <td>Project Mgmt</td>
+              <td>KB209</td>
+              <td>B09</td>
+            </tr>
+          </table>
+        </td></tr>
+      </table>
+    </body></html>
+    """
+    exams = parse_exam_timetable_html(nested_html)
+    assert len(exams) == 6
+    by_code = {e["course_code"]: e for e in exams}
+
+    assert by_code["UALB1003"]["date_iso"] == "2026-12-19"
+    assert by_code["UALB1003"]["start_time"] == "09:00"
+    assert by_code["UALB1003"]["end_time"] == "11:30"
+    assert by_code["UALB1003"]["venue"] == "DEWAN TUN DR LING"
+    assert by_code["UALB1003"]["seat"] == "C12"
+
+    # Rowspan propagated date and time to the second course row
+    assert by_code["UALF1003"]["date_iso"] == "2026-12-19"
+    assert by_code["UALF1003"]["start_time"] == "09:00"
+    assert by_code["UALF1003"]["end_time"] == "11:30"
+    assert by_code["UALF1003"]["seat"] == "C14"
+
+    # Single p.m. time
+    assert by_code["UEEA1243"]["start_time"] == "14:00"
+    assert by_code["UEEA1243"]["time_raw"] == "2.00 p.m."
+
+    # 4-digit 24-hour range
+    assert by_code["UEEA2543"]["start_time"] == "09:00"
+    assert by_code["UEEA2543"]["end_time"] == "11:30"
+
+    # Hour-only am range
+    assert by_code["UECM1723"]["start_time"] == "09:00"
+    assert by_code["UECM1723"]["end_time"] == "11:00"
+
+    # Session label preserved verbatim
+    assert by_code["UEME4253"]["time_raw"] == "Morning"
+    assert by_code["UEME4253"]["venue"] == "KB209"
+    assert by_code["UEME4253"]["seat"] == "B09"
+
+
+def test_styles_css_uses_only_defined_study_hub_variables() -> None:
+    css = (Path(__file__).resolve().parent.parent / "wble_organizer" / "ui" / "styles.css").read_text(encoding="utf-8")
+    assert "var(--accent)" not in css
+    assert "var(--text-" not in css
+    assert ".study-tab.active" in css
+    assert "var(--color-primary)" in css
+    assert "var(--color-on-primary)" in css
