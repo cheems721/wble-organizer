@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -812,3 +813,210 @@ def apply_pdf_merge(
 
     atomic_write_bytes(out_target, out_bytes)
     return out_target
+
+
+_WORD_NORM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _normalize_page_text(text: str) -> tuple[str, set[str]]:
+    cleaned = _WORD_NORM_RE.sub(" ", (text or "").lower()).strip()
+    if not cleaned:
+        return "", set()
+    tokens = {tok for tok in cleaned.split() if len(tok) >= 2}
+    return cleaned, tokens
+
+
+def _safe_extract_page_text(page: Any) -> str:
+    try:
+        return page.extract_text() or ""
+    except Exception:
+        return ""
+
+
+def _match_source_pages(
+    source_reader: PdfReader,
+    target_reader: PdfReader,
+) -> dict[int, tuple[int | None, float, str]]:
+    """Map each source page index to `(target_index | None, score, method)`."""
+    src_meta: list[tuple[str, set[str], str]] = []
+    for page in source_reader.pages:
+        norm, toks = _normalize_page_text(_safe_extract_page_text(page))
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest() if norm else ""
+        src_meta.append((norm, toks, digest))
+
+    dst_meta: list[tuple[str, set[str], str]] = []
+    dst_by_hash: dict[str, list[int]] = {}
+    for ti, page in enumerate(target_reader.pages):
+        norm, toks = _normalize_page_text(_safe_extract_page_text(page))
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest() if norm else ""
+        dst_meta.append((norm, toks, digest))
+        if digest:
+            dst_by_hash.setdefault(digest, []).append(ti)
+
+    same_count = len(source_reader.pages) == len(target_reader.pages)
+    mapping: dict[int, tuple[int | None, float, str]] = {}
+
+    for si, (s_norm, s_toks, s_hash) in enumerate(src_meta):
+        if s_hash and s_hash in dst_by_hash:
+            candidates = dst_by_hash[s_hash]
+            best_ti = min(candidates, key=lambda ti: (abs(ti - si), ti))
+            mapping[si] = (best_ti, 1.0, "exact")
+            continue
+
+        if s_toks:
+            best_ti = -1
+            best_score = 0.0
+            best_dist = 10**9
+            s_slice = s_norm[:2000]
+            for ti, (t_norm, t_toks, _) in enumerate(dst_meta):
+                if not t_toks:
+                    continue
+                union_len = len(s_toks | t_toks)
+                jaccard = len(s_toks & t_toks) / union_len if union_len else 0.0
+                if jaccard < 0.2:
+                    continue
+                seq_ratio = SequenceMatcher(None, s_slice, t_norm[:2000]).ratio()
+                score = 0.5 * jaccard + 0.5 * seq_ratio
+                dist = abs(ti - si)
+                if score > best_score + 1e-9 or (abs(score - best_score) <= 1e-9 and dist < best_dist):
+                    best_score = score
+                    best_ti = ti
+                    best_dist = dist
+            if best_ti >= 0 and best_score >= 0.45:
+                mapping[si] = (best_ti, round(best_score, 3), "similarity")
+                continue
+
+        if same_count and len(s_norm) < 20 and len(dst_meta[si][0]) < 20:
+            mapping[si] = (si, 0.5, "same_index_fallback")
+            continue
+
+        mapping[si] = (None, 0.0, "unmatched")
+
+    return mapping
+
+
+def migrate_pdf_annotations(
+    source_pdf: Path,
+    target_pdf: Path,
+    backup_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Copy user annotations from `source_pdf` onto matching pages of `target_pdf`.
+
+    Uses exact text hash and Jaccard + SequenceMatcher similarity so inserted/shifted
+    slides still receive the right highlights and notes. Creates a backup before writing.
+    """
+    src_path = Path(source_pdf)
+    dst_path = Path(target_pdf)
+    src_bytes = src_path.read_bytes()
+    dst_bytes = dst_path.read_bytes()
+
+    src_reader = PdfReader(io.BytesIO(src_bytes))
+    dst_reader = PdfReader(io.BytesIO(dst_bytes))
+    page_map = _match_source_pages(src_reader, dst_reader)
+
+    matched_pages: list[dict[str, Any]] = []
+    unmatched_pages: list[dict[str, Any]] = []
+    source_annot_count = 0
+    copied_count = 0
+    skipped_duplicate_count = 0
+    plan_by_target: dict[int, list[tuple[int, _ParsedAnnot]]] = {}
+
+    for si, src_page in enumerate(src_reader.pages):
+        src_annots = _parse_page_annotations(src_page)
+        if not src_annots:
+            continue
+        source_annot_count += len(src_annots)
+        ti, score, method = page_map.get(si, (None, 0.0, "unmatched"))
+        if ti is None:
+            unmatched_pages.append({"source_page": si + 1, "annot_count": len(src_annots)})
+            continue
+
+        dst_existing = _parse_page_annotations(dst_reader.pages[ti])
+        existing_sigs = {(a.key, a.payload_hash) for a in dst_existing.values()}
+        existing_contents = {
+            _pdf_text(_resolve(ann_ref).get("/Contents")).strip()
+            for ann_ref in (_resolve(dst_reader.pages[ti].get("/Annots")) or [])
+            if isinstance(_resolve(ann_ref), DictionaryObject)
+        }
+        page_copied = 0
+        for annot in src_annots.values():
+            sig = (annot.key, annot.payload_hash)
+            raw_src_annots = _resolve(src_page.get("/Annots")) or []
+            src_obj = _resolve(raw_src_annots[annot.annot_index]) if annot.annot_index < len(raw_src_annots) else None
+            src_contents = _pdf_text(src_obj.get("/Contents")).strip() if isinstance(src_obj, DictionaryObject) else ""
+            if sig in existing_sigs:
+                skipped_duplicate_count += 1
+                continue
+            if annot.key in dst_existing and src_contents and src_contents in existing_contents:
+                skipped_duplicate_count += 1
+                continue
+            plan_by_target.setdefault(ti, []).append((si, annot))
+            page_copied += 1
+            copied_count += 1
+
+        matched_pages.append(
+            {
+                "source_page": si + 1,
+                "target_page": ti + 1,
+                "score": score,
+                "method": method,
+                "annot_count": len(src_annots),
+                "to_copy": page_copied,
+            }
+        )
+
+    base_result: dict[str, Any] = {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "source_annot_count": source_annot_count,
+        "copied_count": copied_count,
+        "skipped_duplicate_count": skipped_duplicate_count,
+        "matched_pages": matched_pages,
+        "unmatched_pages": unmatched_pages,
+        "backup_path": None,
+    }
+    if dry_run or copied_count == 0:
+        return base_result
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    snapshot_dir = Path(backup_dir) / stamp
+    suffix = 1
+    while snapshot_dir.exists():
+        snapshot_dir = Path(backup_dir) / f"{stamp}_{suffix}"
+        suffix += 1
+    backup_path = snapshot_dir / f"{dst_path.stem or 'document'}.before-migrate.pdf"
+    atomic_write_bytes(backup_path, dst_bytes)
+
+    writer = PdfWriter(clone_from=dst_reader)
+    for ti, items in plan_by_target.items():
+        page = writer.pages[ti]
+        existing_raw = _resolve(page.get("/Annots"))
+        new_annots = list(existing_raw) if isinstance(existing_raw, ArrayObject) else []
+        for si, annot in items:
+            src_annots_raw = _resolve(src_reader.pages[si].get("/Annots"))
+            if not isinstance(src_annots_raw, ArrayObject):
+                continue
+            _append_remote_annot(
+                writer,
+                page,
+                src_annots_raw,
+                new_annots,
+                annot.annot_index,
+                annot.popup_index,
+            )
+        if new_annots:
+            page[NameObject("/Annots")] = ArrayObject(new_annots)
+
+    out_buf = io.BytesIO()
+    writer.write(out_buf)
+    out_bytes = out_buf.getvalue()
+
+    verify_reader = PdfReader(io.BytesIO(out_bytes))
+    if len(verify_reader.pages) != len(dst_reader.pages):
+        raise ValueError("Migrated PDF page count verification failed")
+
+    atomic_write_bytes(dst_path, out_bytes)
+    base_result["backup_path"] = str(backup_path)
+    return base_result

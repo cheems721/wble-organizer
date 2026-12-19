@@ -19,6 +19,10 @@
       title: "Past Year Papers",
       subtitle: "Search and download UTAR Student Intranet exam papers straight into each course folder.",
     },
+    study: {
+      title: "Study Hub",
+      subtitle: "Search inside PDFs & notes, view notices and MS Teams codes, pull UTAR timetables, and export revision summaries.",
+    },
     sync: {
       title: "Sync & History",
       subtitle: "Keep your laptop and home PC in sync and restore any earlier version safely.",
@@ -50,7 +54,10 @@
     renderedLogCount: 0,
     renderedPypLogCount: 0,
     pypSearchResult: null,
-    dirty: { courses: true, files: true, pastpapers: true, sync: true, conflicts: true },
+    studyTab: "search",
+    studyHubData: { course_intel: {}, timetable: { fetched_at: null, classes: [], exams: [], warnings: [] }, updated_pairs: [], courses: [] },
+    lastRevisionPath: "",
+    dirty: { courses: true, files: true, pastpapers: true, study: true, sync: true, conflicts: true },
   };
 
   function byId(id) {
@@ -316,6 +323,10 @@
     if (moveModal && !moveModal.classList.contains("hidden")) {
       return moveModal;
     }
+    const migrateModal = byId("migrate-modal");
+    if (migrateModal && !migrateModal.classList.contains("hidden")) {
+      return migrateModal;
+    }
     const confirmModal = byId("confirm-modal");
     if (confirmModal && !confirmModal.classList.contains("hidden")) {
       return confirmModal;
@@ -334,6 +345,7 @@
     state.dirty.courses = true;
     state.dirty.files = true;
     state.dirty.pastpapers = true;
+    state.dirty.study = true;
     state.dirty.sync = true;
     state.dirty.conflicts = true;
   }
@@ -371,6 +383,12 @@
       }
     } else if (viewName === "pastpapers" && state.dirty.pastpapers) {
       renderPastPapersView();
+    } else if (viewName === "study" && state.dirty.study) {
+      if (state.appState && state.appState.configured) {
+        loadStudyHubView();
+      } else {
+        renderStudyHubView();
+      }
     } else if (viewName === "sync") {
       if (state.dirty.sync) {
         if (state.appState && state.appState.configured) {
@@ -477,6 +495,12 @@
       if (byId("btn-pyp-download-all")) {
         byId("btn-pyp-download-all").disabled = !configured;
       }
+      ["btn-open-migrate-modal", "btn-fetch-timetable", "btn-export-deadlines-ics", "btn-export-timetable-ics", "btn-pdf-search", "btn-export-revision"].forEach(function (id) {
+        const b = byId(id);
+        if (b) {
+          b.disabled = !configured;
+        }
+      });
     }
   }
 
@@ -527,6 +551,34 @@
         },
       });
 
+      const infoChildren = [
+        el("div", { className: "course-title", text: course.raw_title }),
+        el("div", { className: "course-id-meta", text: "WBLE ID " + course.course_id }),
+      ];
+
+      const codeMatches = String(course.raw_title || "").toUpperCase().match(/\b[A-Z]{2,4}\d{4,5}\b/g) || [];
+      const uniqueCodes = [];
+      codeMatches.forEach(function (c) {
+        if (uniqueCodes.indexOf(c) === -1) {
+          uniqueCodes.push(c);
+        }
+      });
+      if (uniqueCodes.length >= 2) {
+        const cohortSelect = el("select", {
+          className: "course-cohort-select",
+          attrs: { "aria-label": "Cohort filter for " + course.raw_title },
+        });
+        cohortSelect.appendChild(el("option", { text: "All codes (no filter)", attrs: { value: "" } }));
+        uniqueCodes.forEach(function (code) {
+          cohortSelect.appendChild(el("option", { text: "Only " + code, attrs: { value: code } }));
+        });
+        cohortSelect.value = course.preferred_code || "";
+        cohortSelect.addEventListener("change", function () {
+          handleSetCoursePreferredCode(course.course_id, cohortSelect.value);
+        });
+        infoChildren.push(cohortSelect);
+      }
+
       const row = el(
         "div",
         {
@@ -535,10 +587,7 @@
         },
         [
           el("label", { className: "course-toggle" }, [checkbox]),
-          el("div", { className: "course-info" }, [
-            el("div", { className: "course-title", text: course.raw_title }),
-            el("div", { className: "course-id-meta", text: "WBLE ID " + course.course_id }),
-          ]),
+          el("div", { className: "course-info" }, infoChildren),
           el("div", { className: "course-folder-editor" }, [folderInput, saveBtn]),
         ]
       );
@@ -1378,11 +1427,503 @@
     }
   }
 
-  async function handleOpenInEdge(relPath) {
+  async function handleOpenInEdge(relPath, pageNum) {
     try {
-      await api().open_in_edge(relPath);
+      if (pageNum !== undefined && pageNum !== null && Number(pageNum) >= 1) {
+        await api().open_in_edge(relPath, Number(pageNum));
+      } else {
+        await api().open_in_edge(relPath);
+      }
     } catch (err) {
       showToast("Couldn't open in Edge: " + formatError(err), "danger");
+    }
+  }
+
+  async function handleSetCoursePreferredCode(courseId, preferredCode) {
+    try {
+      const updated = await api().set_course_preferred_code(courseId, preferredCode);
+      if (state.appState) {
+        state.appState.courses = updated;
+      }
+      showToast(
+        preferredCode
+          ? "Cohort filter pinned to " + preferredCode + " for next WBLE sync."
+          : "Cohort filter cleared for this course.",
+        "success"
+      );
+    } catch (err) {
+      showToast("Couldn't update cohort filter: " + formatError(err), "danger");
+    }
+  }
+
+  function switchStudyTab(tabName) {
+    state.studyTab = tabName;
+    document.querySelectorAll(".study-tab").forEach(function (btn) {
+      const active = btn.getAttribute("data-study-tab") === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".study-panel").forEach(function (panel) {
+      const active = panel.id === "study-tab-" + tabName;
+      panel.classList.toggle("active", active);
+      panel.classList.toggle("hidden", !active);
+    });
+  }
+
+  async function loadStudyHubView() {
+    try {
+      const data = await api().get_study_hub();
+      state.studyHubData = data || state.studyHubData;
+      renderStudyHubView();
+      state.dirty.study = false;
+    } catch (err) {
+      showToast("Couldn't load Study Hub: " + formatError(err), "danger");
+    }
+  }
+
+  function renderStudyCourseDropdowns() {
+    const courses = (state.studyHubData && state.studyHubData.courses) || (state.appState && state.appState.courses) || [];
+    const folders = [];
+    courses.forEach(function (c) {
+      if (c.folder_name && folders.indexOf(c.folder_name) === -1) {
+        folders.push(c.folder_name);
+      }
+    });
+    (state.filesPayload.course_folders || []).forEach(function (f) {
+      if (f && folders.indexOf(f) === -1) {
+        folders.push(f);
+      }
+    });
+    folders.sort();
+
+    const searchSel = byId("select-pdf-search-course");
+    if (searchSel) {
+      const prev = searchSel.value;
+      const frag = document.createDocumentFragment();
+      frag.appendChild(el("option", { text: "All Courses", attrs: { value: "" } }));
+      folders.forEach(function (folder) {
+        frag.appendChild(el("option", { text: folder, attrs: { value: folder } }));
+      });
+      searchSel.replaceChildren(frag);
+      searchSel.value = folders.indexOf(prev) !== -1 ? prev : "";
+    }
+
+    const revSel = byId("select-revision-course");
+    if (revSel) {
+      const prevRev = revSel.value;
+      const revFrag = document.createDocumentFragment();
+      revFrag.appendChild(el("option", { text: "Select a course...", attrs: { value: "" } }));
+      folders.forEach(function (folder) {
+        revFrag.appendChild(el("option", { text: folder, attrs: { value: folder } }));
+      });
+      revSel.replaceChildren(revFrag);
+      revSel.value = folders.indexOf(prevRev) !== -1 ? prevRev : (folders[0] || "");
+    }
+  }
+
+  function renderNoticesPanel() {
+    const intelMap = (state.studyHubData && state.studyHubData.course_intel) || {};
+    const keys = Object.keys(intelMap);
+    byId("notices-course-count").textContent = String(keys.length);
+    const listEl = byId("notices-list");
+    const emptyEl = byId("notices-empty");
+    const frag = document.createDocumentFragment();
+    let anyCard = false;
+
+    keys.sort().forEach(function (cid) {
+      const info = intelMap[cid];
+      if (!info) {
+        return;
+      }
+      const teams = info.teams_codes || [];
+      const notices = info.notices || [];
+      if (teams.length === 0 && notices.length === 0) {
+        return;
+      }
+      anyCard = true;
+      const cardChildren = [
+        el("div", { className: "card-header" }, [
+          el("div", {}, [
+            el("h3", { text: info.course_folder || info.raw_title || cid }),
+            el("p", { className: "muted-text", text: info.raw_title || "" }),
+          ]),
+        ]),
+      ];
+
+      if (teams.length > 0) {
+        const codeRow = el("div", { className: "teams-code-row" }, [
+          el("span", { className: "meta-label", text: "MS Teams Code" }),
+        ]);
+        teams.forEach(function (code) {
+          codeRow.appendChild(
+            el("button", {
+              className: "chip code-chip",
+              text: code,
+              attrs: { type: "button", title: "Copy MS Teams code" },
+              onClick: function () {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  navigator.clipboard.writeText(code).then(function () {
+                    showToast("Copied MS Teams code: " + code, "success");
+                  }).catch(function () {
+                    showToast("MS Teams code: " + code, "info");
+                  });
+                } else {
+                  showToast("MS Teams code: " + code, "info");
+                }
+              },
+            })
+          );
+        });
+        cardChildren.push(codeRow);
+      }
+
+      if (notices.length > 0) {
+        const nList = el("div", { className: "notice-list" });
+        notices.forEach(function (n) {
+          const kind = String(n.kind || "notice");
+          let badgeClass = "badge badge-muted";
+          if (kind === "test" || kind === "cancellation") {
+            badgeClass = "badge badge-danger";
+          } else if (kind === "assignment" || kind === "replacement") {
+            badgeClass = "badge badge-warning";
+          } else if (kind === "teams") {
+            badgeClass = "badge badge-info";
+          }
+          const metaParts = [];
+          if (n.date_iso) {
+            metaParts.push(n.date_iso);
+          }
+          if (n.time_raw) {
+            metaParts.push(n.time_raw);
+          }
+          if (n.venue) {
+            metaParts.push(n.venue);
+          }
+          nList.appendChild(
+            el("div", { className: "notice-item" }, [
+              el("div", { className: "notice-item-head" }, [
+                el("span", { className: badgeClass, text: kind.toUpperCase() }),
+                el("strong", { text: n.title || "Notice" }),
+                metaParts.length > 0 ? el("span", { className: "notice-meta", text: metaParts.join(" · ") }) : null,
+              ]),
+              n.summary ? el("p", { className: "notice-summary", text: n.summary }) : null,
+            ])
+          );
+        });
+        cardChildren.push(nList);
+      }
+
+      frag.appendChild(el("div", { className: "card" }, cardChildren));
+    });
+
+    listEl.replaceChildren(frag);
+    emptyEl.classList.toggle("hidden", anyCard);
+  }
+
+  function renderTimetablePanel() {
+    const tt = (state.studyHubData && state.studyHubData.timetable) || { fetched_at: null, classes: [], exams: [], warnings: [] };
+    const classes = tt.classes || [];
+    const exams = tt.exams || [];
+    const warnings = tt.warnings || [];
+
+    byId("timetable-last-fetched").textContent = formatTimestamp(tt.fetched_at);
+    byId("timetable-counts").textContent = classes.length + " / " + exams.length;
+
+    const warnBox = byId("timetable-warnings-box");
+    const warnList = byId("timetable-warnings-list");
+    if (warnings.length > 0) {
+      const wFrag = document.createDocumentFragment();
+      warnings.forEach(function (w) {
+        wFrag.appendChild(el("li", { text: w }));
+      });
+      warnList.replaceChildren(wFrag);
+      warnBox.classList.remove("hidden");
+    } else {
+      warnList.replaceChildren();
+      warnBox.classList.add("hidden");
+    }
+
+    const cTbody = byId("timetable-classes-tbody");
+    const cFrag = document.createDocumentFragment();
+    classes.forEach(function (c) {
+      const timeTxt = [c.start_time, c.end_time].filter(Boolean).join(" - ");
+      cFrag.appendChild(
+        el("tr", {}, [
+          el("td", { text: c.day || "-" }),
+          el("td", { className: "tabular-num", text: timeTxt || "-" }),
+          el("td", { text: c.course_code + (c.course_title ? " — " + c.course_title : "") }),
+          el("td", { text: c.session_type || "-" }),
+          el("td", { text: c.venue || "-" }),
+        ])
+      );
+    });
+    cTbody.replaceChildren(cFrag);
+    byId("timetable-classes-empty").classList.toggle("hidden", classes.length > 0);
+
+    const eTbody = byId("timetable-exams-tbody");
+    const eFrag = document.createDocumentFragment();
+    exams.forEach(function (ex) {
+      eFrag.appendChild(
+        el("tr", {}, [
+          el("td", { className: "tabular-num", text: ex.date_iso || ex.date_raw || "-" }),
+          el("td", { className: "tabular-num", text: ex.time_raw || [ex.start_time, ex.end_time].filter(Boolean).join(" - ") || "-" }),
+          el("td", { text: ex.course_code + (ex.course_title ? " — " + ex.course_title : "") }),
+          el("td", { text: ex.venue || "-" }),
+          el("td", { text: ex.seat || "-" }),
+        ])
+      );
+    });
+    eTbody.replaceChildren(eFrag);
+    byId("timetable-exams-empty").classList.toggle("hidden", exams.length > 0);
+  }
+
+  function renderStudyHubView() {
+    renderStudyCourseDropdowns();
+    renderNoticesPanel();
+    renderTimetablePanel();
+  }
+
+  async function handlePdfContentSearch() {
+    const query = (byId("input-pdf-search").value || "").trim();
+    const courseFolder = byId("select-pdf-search-course").value || "";
+    const notesOnly = Boolean(byId("check-pdf-notes-only").checked);
+    const btn = byId("btn-pdf-search");
+    if (!query) {
+      showToast("Enter a keyword to search inside your PDFs.", "warning");
+      byId("input-pdf-search").focus();
+      return;
+    }
+    setButtonLoading(btn, true, "Searching...", "Search");
+    try {
+      const res = await api().search_library_content(query, courseFolder, notesOnly);
+      const results = res.results || [];
+      const stats = res.stats || {};
+      byId("pdf-search-meta").textContent =
+        "Found " + results.length + " match(es) across " + (stats.indexed_files || 0) + " indexed PDF(s).";
+
+      const listEl = byId("pdf-search-results");
+      const frag = document.createDocumentFragment();
+      results.forEach(function (hit) {
+        const isNote = hit.source_kind === "note";
+        frag.appendChild(
+          el("div", { className: "card study-result-card" }, [
+            el("div", { className: "study-result-head" }, [
+              el("div", { className: "study-result-title" }, [
+                createFileTypeIcon(hit.filename),
+                el("span", { text: hit.filename }),
+                el("span", { className: "badge badge-muted", text: hit.course_folder + " / " + hit.category }),
+                el("span", { className: "pill pill-info tabular-num", text: "Page " + hit.page_num }),
+                el("span", {
+                  className: isNote ? "badge badge-warning" : "badge badge-muted",
+                  text: isNote ? "My Note" : "Slide Text",
+                }),
+              ]),
+              el("button", {
+                className: "btn btn-secondary btn-sm",
+                text: "Open Page in Edge",
+                attrs: { type: "button" },
+                onClick: function () {
+                  handleOpenInEdge(hit.relative_path, hit.page_num);
+                },
+              }),
+            ]),
+            el("p", { className: "study-snippet", text: hit.snippet || "" }),
+          ])
+        );
+      });
+      listEl.replaceChildren(frag);
+      byId("pdf-search-empty").classList.toggle("hidden", results.length > 0);
+    } catch (err) {
+      showToast("PDF search failed: " + formatError(err), "danger");
+    } finally {
+      setButtonLoading(btn, false, "Searching...", "Search");
+    }
+  }
+
+  async function handleExportDeadlinesIcs() {
+    try {
+      const res = await api().export_deadlines_ics("");
+      if (!res.ok) {
+        showToast(res.message || "No deadlines to export.", "warning");
+        return;
+      }
+      showToast("Exported " + res.event_count + " deadline/notice event(s) to .ics.", "success");
+    } catch (err) {
+      showToast("Couldn't export .ics: " + formatError(err), "danger");
+    }
+  }
+
+  async function handleFetchTimetable() {
+    const btn = byId("btn-fetch-timetable");
+    setButtonLoading(btn, true, "Pulling...", "Pull from UTAR Portal");
+    try {
+      const res = await api().fetch_utar_timetable();
+      if (res.cancelled) {
+        showToast(res.message || "Portal sign-in cancelled.", "warning");
+      } else {
+        state.studyHubData.timetable = res.timetable || state.studyHubData.timetable;
+        renderTimetablePanel();
+        const tt = state.studyHubData.timetable;
+        showToast(
+          "Pulled " + ((tt.classes || []).length) + " class(es) and " + ((tt.exams || []).length) + " exam(s).",
+          (tt.warnings && tt.warnings.length > 0) ? "warning" : "success"
+        );
+      }
+      await refreshState();
+    } catch (err) {
+      showToast("Couldn't pull UTAR timetable: " + formatError(err), "danger");
+    } finally {
+      setButtonLoading(btn, false, "Pull from UTAR Portal", "Pull from UTAR Portal");
+    }
+  }
+
+  async function handleExportTimetableIcs() {
+    try {
+      const res = await api().export_timetable_ics("all");
+      if (!res.ok) {
+        showToast(res.message || "No timetable entries to export.", "warning");
+        return;
+      }
+      showToast("Exported " + res.event_count + " timetable event(s) to .ics.", "success");
+    } catch (err) {
+      showToast("Couldn't export timetable .ics: " + formatError(err), "danger");
+    }
+  }
+
+  async function handleExportRevisionSummary() {
+    const courseFolder = byId("select-revision-course").value || "";
+    const fmt = byId("select-revision-format").value || "md";
+    if (!courseFolder) {
+      showToast("Pick a course folder first.", "warning");
+      return;
+    }
+    const btn = byId("btn-export-revision");
+    setButtonLoading(btn, true, "Exporting...", "Export My Highlights");
+    try {
+      const res = await api().export_revision_summary(courseFolder, fmt, true);
+      state.lastRevisionPath = res.relative_path || "";
+      byId("revision-result-meta").textContent =
+        "Compiled " + (res.annotation_count || 0) + " highlight(s)/note(s) from " + (res.pdf_count || 0) + " PDF(s).";
+      byId("revision-result-path").textContent = res.relative_path || "";
+      byId("revision-result-card").classList.remove("hidden");
+      state.dirty.files = true;
+      showToast("Saved revision summary to " + res.relative_path, "success");
+    } catch (err) {
+      showToast("Couldn't export revision summary: " + formatError(err), "danger");
+    } finally {
+      setButtonLoading(btn, false, "Export My Highlights", "Export My Highlights");
+    }
+  }
+
+  async function openMigrateModal(triggerEl) {
+    state.lastModalTrigger = triggerEl || document.activeElement;
+    const previewBox = byId("migrate-preview-box");
+    previewBox.classList.add("hidden");
+    byId("migrate-preview-text").textContent = "";
+
+    const pdfFiles = (state.filesPayload.files || []).filter(function (f) {
+      return String(f.filename || "").toLowerCase().endsWith(".pdf");
+    });
+    const srcSel = byId("migrate-source-select");
+    const dstSel = byId("migrate-target-select");
+    const srcFrag = document.createDocumentFragment();
+    const dstFrag = document.createDocumentFragment();
+    pdfFiles.forEach(function (f) {
+      srcFrag.appendChild(el("option", { text: f.relative_path, attrs: { value: f.relative_path } }));
+      dstFrag.appendChild(el("option", { text: f.relative_path, attrs: { value: f.relative_path } }));
+    });
+    srcSel.replaceChildren(srcFrag);
+    dstSel.replaceChildren(dstFrag);
+    if (pdfFiles.length >= 2) {
+      dstSel.value = pdfFiles[1].relative_path;
+    }
+
+    const pairsWrap = byId("migrate-pairs-wrap");
+    const pairsList = byId("migrate-pairs-list");
+    pairsList.replaceChildren();
+    pairsWrap.classList.add("hidden");
+    if (state.appState && state.appState.configured) {
+      try {
+        const pairs = await api().find_updated_pdf_pairs("");
+        if (pairs && pairs.length > 0) {
+          const pFrag = document.createDocumentFragment();
+          pairs.forEach(function (pair) {
+            pFrag.appendChild(
+              el("button", {
+                className: "chip",
+                text: pair.source_name + " -> " + pair.target_name,
+                attrs: { type: "button" },
+                onClick: function () {
+                  srcSel.value = pair.source_path;
+                  dstSel.value = pair.target_path;
+                  previewBox.classList.add("hidden");
+                },
+              })
+            );
+          });
+          pairsList.replaceChildren(pFrag);
+          pairsWrap.classList.remove("hidden");
+          srcSel.value = pairs[0].source_path;
+          dstSel.value = pairs[0].target_path;
+        }
+      } catch (_ignored) {
+        // Optional pair suggestions
+      }
+    }
+
+    setBackgroundInert(true);
+    byId("migrate-modal").classList.remove("hidden");
+    srcSel.focus();
+  }
+
+  function closeMigrateModal(skipFocusRestore) {
+    const trigger = state.lastModalTrigger;
+    state.lastModalTrigger = null;
+    byId("migrate-modal").classList.add("hidden");
+    setBackgroundInert(false);
+    if (!skipFocusRestore) {
+      restorePostActionFocus(trigger);
+    }
+  }
+
+  async function handleMigrateAction(dryRun) {
+    const src = byId("migrate-source-select").value || "";
+    const dst = byId("migrate-target-select").value || "";
+    if (!src || !dst) {
+      showToast("Choose both a source PDF and a target PDF.", "warning");
+      return;
+    }
+    if (src === dst) {
+      showToast("Source and target PDFs must be different files.", "warning");
+      return;
+    }
+    const btn = byId(dryRun ? "btn-migrate-preview" : "btn-migrate-apply");
+    const idleLabel = dryRun ? "Preview Match" : "Copy Highlights";
+    setButtonLoading(btn, true, dryRun ? "Matching..." : "Copying...", idleLabel);
+    try {
+      const res = await api().migrate_highlights(src, dst, dryRun);
+      if (res.locked_file) {
+        showToast(res.message || "Target PDF is open in Edge. Close it and retry.", "danger");
+        return;
+      }
+      const matched = (res.matched_pages || []).length;
+      const unmatched = (res.unmatched_pages || []).length;
+      const summaryTxt =
+        "Matched " + matched + " annotated page(s)" +
+        (unmatched > 0 ? " (" + unmatched + " unmatched)" : "") +
+        ": " + (res.copied_count || 0) + " highlight(s)/note(s) to copy, " +
+        (res.skipped_duplicate_count || 0) + " already present.";
+      if (dryRun) {
+        byId("migrate-preview-text").textContent = summaryTxt;
+        byId("migrate-preview-box").classList.remove("hidden");
+      } else {
+        closeMigrateModal(false);
+        showToast("Copied " + (res.copied_count || 0) + " highlight(s)/note(s) to updated PDF.", "success");
+      }
+    } catch (err) {
+      showToast("Highlight migration failed: " + formatError(err), "danger");
+    } finally {
+      setButtonLoading(btn, false, dryRun ? "Matching..." : "Copying...", idleLabel);
     }
   }
 
@@ -1954,6 +2495,12 @@
     }
 
     byId("btn-refresh-files").addEventListener("click", loadFilesView);
+    const openMigrateBtn = byId("btn-open-migrate-modal");
+    if (openMigrateBtn) {
+      openMigrateBtn.addEventListener("click", function () {
+        openMigrateModal(openMigrateBtn);
+      });
+    }
     byId("btn-open-library-folder").addEventListener("click", function () {
       handleOpenFolder("");
     });
@@ -2019,6 +2566,48 @@
       }
     });
 
+    document.querySelectorAll(".study-tab").forEach(function (tabBtn) {
+      tabBtn.addEventListener("click", function () {
+        switchStudyTab(tabBtn.getAttribute("data-study-tab") || "search");
+      });
+    });
+    byId("btn-pdf-search").addEventListener("click", handlePdfContentSearch);
+    byId("input-pdf-search").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        handlePdfContentSearch();
+      }
+    });
+    byId("btn-export-deadlines-ics").addEventListener("click", handleExportDeadlinesIcs);
+    byId("btn-fetch-timetable").addEventListener("click", handleFetchTimetable);
+    byId("btn-export-timetable-ics").addEventListener("click", handleExportTimetableIcs);
+    byId("btn-export-revision").addEventListener("click", handleExportRevisionSummary);
+    byId("btn-revision-open-edge").addEventListener("click", function () {
+      if (state.lastRevisionPath) {
+        handleOpenInEdge(state.lastRevisionPath);
+      }
+    });
+    byId("btn-revision-open-folder").addEventListener("click", function () {
+      if (state.lastRevisionPath) {
+        handleOpenFolder(state.lastRevisionPath);
+      }
+    });
+
+    byId("btn-migrate-cancel").addEventListener("click", function () {
+      closeMigrateModal(false);
+    });
+    byId("btn-migrate-preview").addEventListener("click", function () {
+      handleMigrateAction(true);
+    });
+    byId("btn-migrate-apply").addEventListener("click", function () {
+      handleMigrateAction(false);
+    });
+    byId("migrate-modal").addEventListener("click", function (ev) {
+      if (ev.target === byId("migrate-modal")) {
+        closeMigrateModal(false);
+      }
+    });
+
     byId("btn-move-cancel").addEventListener("click", function () {
       closeMoveModal(false);
     });
@@ -2059,6 +2648,8 @@
           ev.preventDefault();
           if (openModal.id === "move-modal") {
             closeMoveModal(false);
+          } else if (openModal.id === "migrate-modal") {
+            closeMigrateModal(false);
           } else {
             closeConfirmModal(false);
           }
@@ -2083,8 +2674,9 @@
           "1": "courses",
           "2": "files",
           "3": "pastpapers",
-          "4": "sync",
-          "5": "conflicts",
+          "4": "study",
+          "5": "sync",
+          "6": "conflicts",
         };
         if (viewByKey[ev.key]) {
           ev.preventDefault();

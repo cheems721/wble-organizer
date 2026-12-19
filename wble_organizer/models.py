@@ -47,6 +47,7 @@ class Course(_DictMixin):
     raw_title: str
     folder_name: str
     enabled: bool
+    preferred_code: str = ""
 
 
 @dataclass

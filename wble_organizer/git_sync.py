@@ -32,6 +32,8 @@ from wble_organizer.models import (
 )
 from wble_organizer.paths import atomic_write_bytes, ensure_within_root
 from wble_organizer.pdf_merger import analyze_pdf_merge, apply_pdf_merge
+from wble_organizer.portal_timetable import TIMETABLE_REL_PATH, save_timetable
+from wble_organizer.study_tools import COURSE_INTEL_REL_PATH, save_course_intel
 
 MAX_FILE_SIZE_BYTES = 95 * 1024 * 1024
 
@@ -527,6 +529,9 @@ def _auto_resolve_courses_conflict(library_root: Path) -> None:
                     raw_title=_merge_course_field(b.raw_title if b else None, l.raw_title, r.raw_title, has_base),
                     folder_name=_merge_course_field(b.folder_name if b else None, l.folder_name, r.folder_name, has_base),
                     enabled=_merge_course_field(b.enabled if b else None, l.enabled, r.enabled, has_base),
+                    preferred_code=_merge_course_field(
+                        b.preferred_code if b else None, l.preferred_code, r.preferred_code, has_base
+                    ),
                 )
             )
         elif l is not None:
@@ -538,6 +543,49 @@ def _auto_resolve_courses_conflict(library_root: Path) -> None:
 
     save_courses(root, merged)
     _run_git(root, ["add", "--", COURSES_REL_PATH])
+
+
+def _parse_json_dict_bytes(raw: bytes | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _auto_resolve_course_intel_conflict(library_root: Path) -> None:
+    root = Path(library_root).resolve()
+    local_map = _parse_json_dict_bytes(_read_git_blob(root, f":2:{COURSE_INTEL_REL_PATH}"))
+    remote_map = _parse_json_dict_bytes(_read_git_blob(root, f":3:{COURSE_INTEL_REL_PATH}"))
+    merged: dict[str, dict[str, Any]] = {}
+    for cid in dict.fromkeys([*local_map.keys(), *remote_map.keys()]):
+        l_val = local_map.get(cid)
+        r_val = remote_map.get(cid)
+        if isinstance(l_val, dict) and isinstance(r_val, dict):
+            l_ts = str(l_val.get("updated_at") or "")
+            r_ts = str(r_val.get("updated_at") or "")
+            merged[cid] = r_val if r_ts > l_ts else l_val
+        elif isinstance(l_val, dict):
+            merged[cid] = l_val
+        elif isinstance(r_val, dict):
+            merged[cid] = r_val
+    save_course_intel(root, merged)
+    _run_git(root, ["add", "--", COURSE_INTEL_REL_PATH])
+
+
+def _auto_resolve_timetable_conflict(library_root: Path) -> None:
+    root = Path(library_root).resolve()
+    local_data = _parse_json_dict_bytes(_read_git_blob(root, f":2:{TIMETABLE_REL_PATH}"))
+    remote_data = _parse_json_dict_bytes(_read_git_blob(root, f":3:{TIMETABLE_REL_PATH}"))
+    l_ts = str(local_data.get("fetched_at") or "")
+    r_ts = str(remote_data.get("fetched_at") or "")
+    chosen = remote_data if r_ts > l_ts else (local_data or remote_data)
+    if not chosen:
+        chosen = {"fetched_at": None, "classes": [], "exams": [], "warnings": []}
+    save_timetable(root, chosen)
+    _run_git(root, ["add", "--", TIMETABLE_REL_PATH])
 
 
 def _auto_resolve_manifest_conflict(library_root: Path) -> list[dict[str, Any]]:
@@ -793,6 +841,14 @@ def _orchestrate_merge_conflicts(
     if COURSES_REL_PATH in stages_map:
         _auto_resolve_courses_conflict(root)
         stages_map.pop(COURSES_REL_PATH, None)
+
+    if COURSE_INTEL_REL_PATH in stages_map:
+        _auto_resolve_course_intel_conflict(root)
+        stages_map.pop(COURSE_INTEL_REL_PATH, None)
+
+    if TIMETABLE_REL_PATH in stages_map:
+        _auto_resolve_timetable_conflict(root)
+        stages_map.pop(TIMETABLE_REL_PATH, None)
 
     manifest_delete_edits: list[dict[str, Any]] = []
     if MANIFEST_REL_PATH in stages_map:

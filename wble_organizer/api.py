@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -19,6 +20,7 @@ import webview
 
 from wble_organizer.classifier import MAX_COURSE_FOLDER_LEN, clean_course_folder_name, is_academic_course
 from wble_organizer.git_sync import (
+    LOCAL_BACKUPS_REL_DIR,
     _validate_branch_name,
     complete_merge_and_push,
     extract_version_to_temp,
@@ -64,6 +66,22 @@ from wble_organizer.paths import (
     is_symlink_or_junction,
     sanitize_filename,
 )
+from wble_organizer.pdf_merger import migrate_pdf_annotations
+from wble_organizer.portal_timetable import (
+    build_timetable_ics_events,
+    fetch_portal_timetables,
+    load_timetable,
+    save_timetable,
+)
+from wble_organizer.study_tools import (
+    EXPORTS_REL_DIR,
+    build_deadlines_ics_events,
+    export_course_revision_summary,
+    generate_ics_content,
+    load_course_intel,
+    save_course_intel,
+    search_pdf_library,
+)
 from wble_organizer.wble_extractor import WBLE_HOST, _fetch_with_redirect_guard, extract_course
 from wble_organizer.wble_login import (
     WBLE_HOME_URL,
@@ -83,6 +101,10 @@ LOCAL_SYNC_STATE_REL_PATH = ".wble-organizer/local/sync_state.json"
 _EDGE_CANDIDATE_PATHS: tuple[str, ...] = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+_UPDATED_SUFFIX_RE = re.compile(
+    r"(?:\s*\(wble updated \d{4}-\d{2}-\d{2}\)|\s*[-–]\s*updated|\s+updated)\s*$",
+    re.IGNORECASE,
 )
 _SAFE_STARTFILE_EXTENSIONS = frozenset(
     {
@@ -657,6 +679,25 @@ class OrganizerApi:
             save_courses(root, courses)
             return [c.to_dict() for c in courses]
 
+    def set_course_preferred_code(self, course_id: str, preferred_code: str) -> list[dict[str, Any]]:
+        """Pin or clear the preferred cohort course code for a combined WBLE course."""
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            raw_code = str(preferred_code or "").strip()
+            clean_code = normalize_course_code(raw_code) if raw_code else ""
+            courses = load_courses(root)
+            target_id = str(course_id)
+            found = False
+            for course in courses:
+                if course.course_id == target_id:
+                    course.preferred_code = clean_code
+                    found = True
+                    break
+            if not found:
+                raise KeyError(f"Unknown course ID: {course_id!r}")
+            save_courses(root, courses)
+            return [c.to_dict() for c in courses]
+
     def rename_course_folder(self, course_id: str, folder_name: str) -> list[dict[str, Any]]:
         """Rename a course's local folder cleanly and update manifest entries if files exist."""
         with self._exclusive_operation():
@@ -803,6 +844,7 @@ class OrganizerApi:
                             raw_title=raw_title,
                             folder_name=prior.folder_name,
                             enabled=prior.enabled,
+                            preferred_code=prior.preferred_code,
                         )
                     )
                 else:
@@ -828,6 +870,7 @@ class OrganizerApi:
             if changed:
                 save_manifest(root, entries)
 
+            intel_map = load_course_intel(root)
             summaries = []
             try:
                 for course in merged_courses:
@@ -839,6 +882,7 @@ class OrganizerApi:
                         root,
                         entries,
                         on_progress=self._append_progress,
+                        out_intel=intel_map,
                     )
                     save_manifest(root, entries)
                     summaries.append(summary)
@@ -850,6 +894,7 @@ class OrganizerApi:
                 raise
             finally:
                 save_manifest(root, entries)
+                save_course_intel(root, intel_map)
 
             sync_ts = _utc_now_iso()
             state = self._read_sync_state(root)
@@ -1044,12 +1089,17 @@ class OrganizerApi:
                 "message": f"Restored '{entry.title}'. Click Sync from WBLE to re-download it.",
             }
 
-    def open_in_edge(self, relative_path: str) -> dict[str, Any]:
-        """Open a validated study file inside Microsoft Edge (or OS default fallback)."""
+    def open_in_edge(self, relative_path: str, page: int | None = None) -> dict[str, Any]:
+        """Open a validated study file inside Microsoft Edge (optionally jumping to `#page=N` for PDFs)."""
         root, _ = self._require_config()
         target = self._validate_study_file_path(root, relative_path)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {relative_path}")
+        if page is not None and target.suffix.lower() == ".pdf":
+            page_num = int(page)
+            if page_num >= 1:
+                self._opener(["msedge", f"{target.as_uri()}#page={page_num}"])
+                return {"ok": True, "path": str(target), "page": page_num}
         self._open_abs_in_edge(target)
         return {"ok": True, "path": str(target)}
 
@@ -1321,3 +1371,167 @@ class OrganizerApi:
             with self._progress_lock:
                 self._extract_running = False
             self._op_lock.release()
+
+    def find_updated_pdf_pairs(self, course_folder: str = "") -> list[dict[str, Any]]:
+        """Suggest `(original_pdf -> updated_pdf)` pairs within the same folder for highlight migration."""
+        root, _ = self._require_config()
+        course_filter = str(course_folder or "").strip()
+        pdfs = [lf for lf in list_library_files(root, {}) if lf.filename.lower().endswith(".pdf")]
+        if course_filter:
+            pdfs = [lf for lf in pdfs if lf.course_folder == course_filter]
+
+        by_dir: dict[str, dict[str, Any]] = {}
+        for lf in pdfs:
+            parent = str(Path(lf.relative_path).parent).replace("\\", "/")
+            stem_key = Path(lf.filename).stem.strip().lower()
+            by_dir.setdefault(parent, {})[stem_key] = lf
+
+        pairs: list[dict[str, Any]] = []
+        for lf in pdfs:
+            stem = Path(lf.filename).stem
+            stripped = _UPDATED_SUFFIX_RE.sub("", stem).strip()
+            if not stripped or stripped.lower() == stem.lower():
+                continue
+            parent = str(Path(lf.relative_path).parent).replace("\\", "/")
+            base_lf = by_dir.get(parent, {}).get(stripped.lower())
+            if base_lf is not None and base_lf.relative_path != lf.relative_path:
+                pairs.append(
+                    {
+                        "source_path": base_lf.relative_path,
+                        "target_path": lf.relative_path,
+                        "source_name": base_lf.filename,
+                        "target_name": lf.filename,
+                        "course_folder": lf.course_folder,
+                    }
+                )
+        pairs.sort(key=lambda p: (p["course_folder"].lower(), p["source_name"].lower()))
+        return pairs
+
+    def migrate_highlights(
+        self,
+        source_rel_path: str,
+        target_rel_path: str,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Copy PDF highlights and notes from `source_rel_path` onto matching pages of `target_rel_path`."""
+        def _run() -> dict[str, Any]:
+            root, _ = self._require_config()
+            src = self._validate_study_file_path(root, source_rel_path)
+            dst = self._validate_study_file_path(root, target_rel_path)
+            if not src.is_file():
+                raise FileNotFoundError(f"Source PDF not found: {source_rel_path}")
+            if not dst.is_file():
+                raise FileNotFoundError(f"Target PDF not found: {target_rel_path}")
+            if src.suffix.lower() != ".pdf" or dst.suffix.lower() != ".pdf":
+                raise ValueError("Both source and target files must be PDFs.")
+            if src.resolve() == dst.resolve():
+                raise ValueError("Source and target PDFs must be different files.")
+            try:
+                return migrate_pdf_annotations(
+                    src,
+                    dst,
+                    root / LOCAL_BACKUPS_REL_DIR,
+                    dry_run=bool(dry_run),
+                )
+            except FileLockedError as exc:
+                return {
+                    "ok": False,
+                    "locked_file": str(exc.path),
+                    "message": f"Target PDF is open or locked (close it in Edge and retry): {exc.path}",
+                }
+
+        if dry_run:
+            return _run()
+        with self._exclusive_operation():
+            return _run()
+
+    def get_study_hub(self) -> dict[str, Any]:
+        """Return course notices/MS Teams intel, pulled UTAR timetables, updated PDF pairs, and courses."""
+        root, _ = self._require_config()
+        courses = load_courses(root)
+        return {
+            "course_intel": load_course_intel(root),
+            "timetable": load_timetable(root),
+            "updated_pairs": self.find_updated_pdf_pairs(),
+            "courses": [c.to_dict() for c in courses],
+        }
+
+    def search_library_content(
+        self,
+        query: str,
+        course_folder: str = "",
+        notes_only: bool = False,
+    ) -> dict[str, Any]:
+        """Search inside PDFs and Edge sticky notes using the local incremental SQLite FTS5 index."""
+        root, _ = self._require_config()
+        return search_pdf_library(
+            root,
+            query,
+            course_folder=str(course_folder or ""),
+            notes_only=bool(notes_only),
+        )
+
+    def export_revision_summary(
+        self,
+        course_folder: str,
+        output_format: str = "md",
+        open_after: bool = True,
+    ) -> dict[str, Any]:
+        """Compile all Edge highlights and notes for `course_folder` into a Markdown or printable HTML file."""
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            result = export_course_revision_summary(root, course_folder, output_format=output_format)
+            if open_after:
+                abs_out = ensure_study_path_within_root(root, result["relative_path"])
+                if result["format"] == "html":
+                    self._open_abs_in_edge(abs_out)
+                else:
+                    self._open_abs_in_explorer(abs_out)
+            return result
+
+    def export_deadlines_ics(self, course_id: str = "") -> dict[str, Any]:
+        """Export extracted WBLE notices/deadlines to an `.ics` calendar file and reveal it in Explorer."""
+        root, _ = self._require_config()
+        intel = load_course_intel(root)
+        events = build_deadlines_ics_events(intel, course_id=str(course_id or "").strip())
+        if not events:
+            return {"ok": False, "event_count": 0, "message": "No dated notices or deadlines found to export."}
+        cal_label = "UTAR WBLE Deadlines"
+        stem = sanitize_filename(f"wble-deadlines-{course_id}" if course_id else "wble-deadlines", max_len=60)
+        ics_path = root / EXPORTS_REL_DIR / f"{stem}.ics"
+        atomic_write_bytes(ics_path, generate_ics_content(events, cal_name=cal_label).encode("utf-8"))
+        self._open_abs_in_explorer(ics_path)
+        return {"ok": True, "path": str(ics_path), "event_count": len(events)}
+
+    def fetch_utar_timetable(self) -> dict[str, Any]:
+        """Pull class and final exam timetables from UTAR Student Intranet using the portal WebView2 session."""
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            client = self._ensure_portal_client()
+            if client is None:
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "message": "UTAR Student Intranet sign-in was cancelled.",
+                }
+            try:
+                data = fetch_portal_timetables(client)
+            except SessionExpiredError:
+                self._reset_portal_client()
+                raise
+            save_timetable(root, data)
+            return {"ok": True, "cancelled": False, "timetable": data}
+
+    def export_timetable_ics(self, kind: str = "all") -> dict[str, Any]:
+        """Export saved UTAR class/exam timetable entries to an `.ics` calendar file and reveal it in Explorer."""
+        root, _ = self._require_config()
+        tt = load_timetable(root)
+        events = build_timetable_ics_events(tt, kind=str(kind or "all"))
+        if not events:
+            return {"ok": False, "event_count": 0, "message": "No timetable entries available to export."}
+        mode = (kind or "all").strip().lower()
+        stem = sanitize_filename(f"utar-timetable-{mode}", max_len=60)
+        ics_path = root / EXPORTS_REL_DIR / f"{stem}.ics"
+        atomic_write_bytes(ics_path, generate_ics_content(events, cal_name="UTAR Timetable").encode("utf-8"))
+        self._open_abs_in_explorer(ics_path)
+        return {"ok": True, "path": str(ics_path), "event_count": len(events)}

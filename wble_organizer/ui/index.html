@@ -56,6 +56,15 @@
           <kbd class="nav-kbd" aria-hidden="true">Alt+3</kbd>
         </button>
 
+        <button type="button" class="nav-item" data-view="study">
+          <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <span class="nav-label">Study Hub</span>
+          <kbd class="nav-kbd" aria-hidden="true">Alt+4</kbd>
+        </button>
+
         <button type="button" class="nav-item" data-view="sync">
           <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
@@ -64,7 +73,7 @@
             <path d="M16 16h5v5"></path>
           </svg>
           <span class="nav-label">Sync &amp; History</span>
-          <kbd class="nav-kbd" aria-hidden="true">Alt+4</kbd>
+          <kbd class="nav-kbd" aria-hidden="true">Alt+5</kbd>
         </button>
 
         <button type="button" class="nav-item" data-view="conflicts" id="nav-conflicts">
@@ -271,6 +280,7 @@
             <div class="filter-actions">
               <span class="files-count-label tabular-num" id="files-count-label">0 files</span>
               <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-reset-filters">Reset Filters</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-open-migrate-modal">Copy Highlights</button>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-open-library-folder">Open Folder</button>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-files">Refresh</button>
             </div>
@@ -413,7 +423,169 @@
         </div>
       </section>
 
-      <!-- View 4: Sync & History -->
+      <!-- View 4: Study Hub -->
+      <section class="view" id="view-study" aria-label="Study hub tools">
+        <div class="study-tabs" role="tablist" aria-label="Study Hub sections">
+          <button type="button" class="study-tab active" role="tab" id="tab-btn-search" data-study-tab="search" aria-selected="true" aria-controls="study-tab-search">Search PDFs</button>
+          <button type="button" class="study-tab" role="tab" id="tab-btn-notices" data-study-tab="notices" aria-selected="false" aria-controls="study-tab-notices">Notices &amp; Teams</button>
+          <button type="button" class="study-tab" role="tab" id="tab-btn-timetable" data-study-tab="timetable" aria-selected="false" aria-controls="study-tab-timetable">UTAR Timetable</button>
+          <button type="button" class="study-tab" role="tab" id="tab-btn-revision" data-study-tab="revision" aria-selected="false" aria-controls="study-tab-revision">Revision Summary</button>
+        </div>
+
+        <div class="study-panel active" id="study-tab-search" role="tabpanel" aria-labelledby="tab-btn-search">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Search Inside PDFs &amp; Your Own Notes</h3>
+                <p class="muted-text">Searches lecture slides, tutorials, past year papers, and Edge sticky notes locally with exact page numbers.</p>
+              </div>
+            </div>
+            <div class="study-search-row">
+              <input type="search" id="input-pdf-search" placeholder="Search topic or note (e.g. Fourier, Z-Transform)..." aria-label="Search inside PDFs and notes">
+              <select id="select-pdf-search-course" aria-label="Limit PDF search to course">
+                <option value="">All Courses</option>
+              </select>
+              <label class="inline-check">
+                <input type="checkbox" id="check-pdf-notes-only">
+                <span>My Notes Only</span>
+              </label>
+              <button type="button" class="btn btn-primary" id="btn-pdf-search">Search</button>
+            </div>
+            <p class="field-hint study-search-meta" id="pdf-search-meta"></p>
+          </div>
+          <div id="pdf-search-results" class="study-results-list"></div>
+          <div id="pdf-search-empty" class="card empty-state">
+            <p class="empty-title">Search across your entire library</p>
+            <p class="empty-desc">Enter a keyword above to index your PDFs and jump straight to matching pages in Microsoft Edge.</p>
+          </div>
+        </div>
+
+        <div class="study-panel hidden" id="study-tab-notices" role="tabpanel" aria-labelledby="tab-btn-notices">
+          <div class="card action-banner">
+            <div class="action-stats">
+              <div class="stat-item">
+                <span class="stat-label">Extracted Courses</span>
+                <strong class="tabular-num" id="notices-course-count">0</strong>
+              </div>
+            </div>
+            <div class="action-buttons">
+              <button type="button" class="btn btn-primary" id="btn-export-deadlines-ics">Export Deadlines (.ics)</button>
+            </div>
+          </div>
+          <div id="notices-list" class="study-results-list"></div>
+          <div id="notices-empty" class="card empty-state">
+            <p class="empty-title">No notices extracted yet</p>
+            <p class="empty-desc">Run <strong>Sync from WBLE</strong> to extract MS Teams codes, test dates, replacement classes, and assignment deadlines automatically.</p>
+          </div>
+        </div>
+
+        <div class="study-panel hidden" id="study-tab-timetable" role="tabpanel" aria-labelledby="tab-btn-timetable">
+          <div class="card action-banner">
+            <div class="action-stats">
+              <div class="stat-item">
+                <span class="stat-label">Last Pulled</span>
+                <strong class="tabular-num" id="timetable-last-fetched">Never</strong>
+              </div>
+              <div class="stat-divider" aria-hidden="true"></div>
+              <div class="stat-item">
+                <span class="stat-label">Classes / Exams</span>
+                <strong class="tabular-num" id="timetable-counts">0 / 0</strong>
+              </div>
+            </div>
+            <div class="action-buttons">
+              <button type="button" class="btn btn-secondary" id="btn-export-timetable-ics">Export (.ics)</button>
+              <button type="button" class="btn btn-primary" id="btn-fetch-timetable">Pull from UTAR Portal</button>
+            </div>
+          </div>
+          <div class="alert alert-warning hidden" id="timetable-warnings-box" role="status">
+            <ul class="warning-list" id="timetable-warnings-list"></ul>
+          </div>
+          <div class="card table-card">
+            <div class="card-header">
+              <h3>Class Timetable</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="files-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Day</th>
+                    <th scope="col">Time</th>
+                    <th scope="col">Course</th>
+                    <th scope="col">Type</th>
+                    <th scope="col">Venue</th>
+                  </tr>
+                </thead>
+                <tbody id="timetable-classes-tbody"></tbody>
+              </table>
+            </div>
+            <div id="timetable-classes-empty" class="empty-state empty-state-compact">No class timetable entries pulled yet.</div>
+          </div>
+          <div class="card table-card">
+            <div class="card-header">
+              <h3>Final Exam Timetable</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="files-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Date</th>
+                    <th scope="col">Time</th>
+                    <th scope="col">Course</th>
+                    <th scope="col">Venue</th>
+                    <th scope="col">Seat</th>
+                  </tr>
+                </thead>
+                <tbody id="timetable-exams-tbody"></tbody>
+              </table>
+            </div>
+            <div id="timetable-exams-empty" class="empty-state empty-state-compact">No final exam timetable entries pulled yet.</div>
+          </div>
+        </div>
+
+        <div class="study-panel hidden" id="study-tab-revision" role="tabpanel" aria-labelledby="tab-btn-revision">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>One-Click Revision Summary</h3>
+                <p class="muted-text">Collect all your Edge highlights, FreeText notes, and sticky notes across a course into one clean exam revision sheet.</p>
+              </div>
+            </div>
+            <div class="pyp-form-row">
+              <div class="field">
+                <label for="select-revision-course">Course Folder</label>
+                <select id="select-revision-course">
+                  <option value="">Select a course...</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="select-revision-format">Format</label>
+                <select id="select-revision-format">
+                  <option value="md">Markdown (.md)</option>
+                  <option value="html">Printable HTML (.html)</option>
+                </select>
+              </div>
+              <div class="pyp-form-actions">
+                <button type="button" class="btn btn-primary" id="btn-export-revision">Export My Highlights</button>
+              </div>
+            </div>
+          </div>
+          <div class="card hidden" id="revision-result-card">
+            <div class="card-header">
+              <div>
+                <h3>Revision Summary Created</h3>
+                <p class="muted-text" id="revision-result-meta"></p>
+              </div>
+              <div class="filter-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-revision-open-edge">Open in Edge</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-revision-open-folder">Open Folder</button>
+              </div>
+            </div>
+            <p class="mono-path" id="revision-result-path"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 5: Sync & History -->
       <section class="view" id="view-sync" aria-label="Sync and version history">
         <div class="card action-banner">
           <div class="action-stats">
@@ -533,6 +705,38 @@
       <div class="card-actions">
         <button type="button" class="btn btn-secondary" id="btn-move-cancel-secondary">Cancel</button>
         <button type="button" class="btn btn-primary" id="btn-move-confirm">Move File</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Copy Highlights to Updated Slides Modal -->
+  <div class="modal-backdrop hidden" id="migrate-modal" role="dialog" aria-modal="true" aria-labelledby="migrate-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="card-header">
+        <h3 id="migrate-modal-title">Copy Highlights to Updated Slides</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-migrate-cancel" aria-label="Close copy highlights dialog">Close</button>
+      </div>
+      <p class="muted-text">Copies your Edge highlights and sticky notes from an older PDF onto matching pages of an updated version. A backup of the target PDF is saved automatically first.</p>
+      <div id="migrate-pairs-wrap" class="pyp-quick-wrap hidden">
+        <span class="meta-label">Detected pairs</span>
+        <div class="chip-group" id="migrate-pairs-list"></div>
+      </div>
+      <div class="form-grid">
+        <div class="field field-wide">
+          <label for="migrate-source-select">Source PDF (with your highlights)</label>
+          <select id="migrate-source-select"></select>
+        </div>
+        <div class="field field-wide">
+          <label for="migrate-target-select">Target PDF (updated slides)</label>
+          <select id="migrate-target-select"></select>
+        </div>
+      </div>
+      <div class="alert alert-info hidden" id="migrate-preview-box" role="status">
+        <p id="migrate-preview-text"></p>
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn btn-secondary" id="btn-migrate-preview">Preview Match</button>
+        <button type="button" class="btn btn-primary" id="btn-migrate-apply">Copy Highlights</button>
       </div>
     </div>
   </div>

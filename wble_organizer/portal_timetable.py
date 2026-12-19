@@ -1,0 +1,530 @@
+"""UTAR Student Intranet class and final exam timetable fetcher and resilient HTML parsers."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+from typing import Any
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
+import httpx
+
+from wble_organizer.models import SessionExpiredError
+from wble_organizer.past_paper import (
+    _decode_portal_html,
+    _portal_fetch_guard,
+    extract_course_codes,
+    is_portal_login_page_html,
+)
+from wble_organizer.paths import atomic_write_bytes
+
+TIMETABLE_REL_PATH = ".wble-organizer/timetable.json"
+CLASS_TIMETABLE_URL = "https://portal.utar.edu.my/stuIntranet/timetable/index.jsp"
+EXAM_TIMETABLE_URL = "https://portal.utar.edu.my/stuIntranet/examination/examTimetable/index.jsp?status=M"
+
+_MAX_FRAME_HOPS = 2
+_DAY_MAP: dict[str, tuple[str, str, int]] = {
+    "mon": ("Monday", "MO", 0),
+    "monday": ("Monday", "MO", 0),
+    "tue": ("Tuesday", "TU", 1),
+    "tues": ("Tuesday", "TU", 1),
+    "tuesday": ("Tuesday", "TU", 1),
+    "wed": ("Wednesday", "WE", 2),
+    "wednesday": ("Wednesday", "WE", 2),
+    "thu": ("Thursday", "TH", 3),
+    "thur": ("Thursday", "TH", 3),
+    "thurs": ("Thursday", "TH", 3),
+    "thursday": ("Thursday", "TH", 3),
+    "fri": ("Friday", "FR", 4),
+    "friday": ("Friday", "FR", 4),
+    "sat": ("Saturday", "SA", 5),
+    "saturday": ("Saturday", "SA", 5),
+    "sun": ("Sunday", "SU", 6),
+    "sunday": ("Sunday", "SU", 6),
+}
+_MONTHS: dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_TIME_RANGE_RE = re.compile(
+    r"(\d{1,2}[:.]\d{2}\s*(?:AM|PM|am|pm)?)\s*[-–to]+\s*(\d{1,2}[:.]\d{2}\s*(?:AM|PM|am|pm)?)"
+)
+_TIME_SINGLE_RE = re.compile(r"(\d{1,2}(?:[:.]\d{2})?\s*(?:AM|PM|am|pm))")
+_DATE_DMY_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b")
+_DATE_YMD_RE = re.compile(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
+_DATE_WORD_RE = re.compile(
+    r"\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec)\s+(20\d{2})\b",
+    re.IGNORECASE,
+)
+_TYPE_TOKEN_RE = re.compile(r"\b(L|T|P|O|Lecture|Tutorial|Practical|Lab)\b", re.IGNORECASE)
+_VENUE_TOKEN_RE = re.compile(r"\b([A-Z]{2,4}\s?\d{3}[A-Z]?|ONLINE|ZOOM|TEAMS)\b", re.IGNORECASE)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _norm(text: str) -> str:
+    return " ".join((text or "").replace("\xa0", " ").split())
+
+
+def _parse_time_24(raw: str, fallback_ampm: str = "") -> str:
+    text = (raw or "").strip().lower().replace(".", ":")
+    m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$", text)
+    if not m:
+        return ""
+    hour = int(m.group(1))
+    minute = int(m.group(2) or "0")
+    ampm = m.group(3) or fallback_ampm.lower()
+    if not (0 <= minute <= 59):
+        return ""
+    if ampm == "pm" and 1 <= hour <= 11:
+        hour += 12
+    elif ampm == "am" and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23):
+        return ""
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _parse_time_range(raw: str) -> tuple[str, str]:
+    rng = _TIME_RANGE_RE.search(raw or "")
+    if rng:
+        s_raw, e_raw = rng.group(1).strip(), rng.group(2).strip()
+        ampm_m = re.search(r"(am|pm)$", e_raw, re.IGNORECASE)
+        fallback = ampm_m.group(1) if ampm_m else ""
+        return _parse_time_24(s_raw, fallback), _parse_time_24(e_raw)
+    single = _TIME_SINGLE_RE.search(raw or "")
+    if single:
+        return _parse_time_24(single.group(1)), ""
+    return "", ""
+
+
+def _parse_date_iso(raw: str) -> str:
+    text = raw or ""
+    m = _DATE_YMD_RE.search(text)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    m = _DATE_WORD_RE.search(text)
+    if m:
+        month = _MONTHS.get(m.group(2).lower(), 0)
+        try:
+            return datetime(int(m.group(3)), month, int(m.group(1))).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    m = _DATE_DMY_RE.search(text)
+    if m:
+        try:
+            return datetime(int(m.group(3)), int(m.group(2)), int(m.group(1))).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return ""
+
+
+def _norm_day(raw: str) -> str:
+    cleaned = _norm(raw).lower().strip(".:,-")
+    if cleaned in _DAY_MAP:
+        return _DAY_MAP[cleaned][0]
+    for token in cleaned.split():
+        if token in _DAY_MAP:
+            return _DAY_MAP[token][0]
+    return ""
+
+
+def _norm_session_type(raw: str) -> str:
+    t = _norm(raw).upper()
+    if t in ("L", "LEC", "LECTURE"):
+        return "Lecture"
+    if t in ("T", "TUT", "TUTORIAL"):
+        return "Tutorial"
+    if t in ("P", "PRAC", "PRACTICAL", "LAB"):
+        return "Practical"
+    if t in ("O", "OT", "OTHER"):
+        return "Other"
+    return _norm(raw)
+
+
+def _fetch_portal_page_following_frames(client: httpx.Client, url: str) -> str:
+    current_url = url
+    for _ in range(_MAX_FRAME_HOPS + 1):
+        resp = _portal_fetch_guard(client, "GET", current_url)
+        resp.raise_for_status()
+        html = _decode_portal_html(resp)
+        if is_portal_login_page_html(html):
+            raise SessionExpiredError("UTAR Student Intranet session expired while loading timetable.")
+        soup = BeautifulSoup(html, "html.parser")
+        if soup.select("table"):
+            return html
+        frame = None
+        for candidate in soup.select("frame[src], iframe[src]"):
+            src = str(candidate.get("src") or "").strip()
+            name = str(candidate.get("name") or "").lower()
+            src_low = src.lower()
+            if not src or src_low.startswith("javascript:") or src_low.startswith("about:"):
+                continue
+            if any(skip in name or skip in src_low for skip in ("header", "menu", "nav", "footer", "banner")):
+                continue
+            frame = candidate
+            break
+        if frame is None:
+            return html
+        current_url = urljoin(str(resp.url), str(frame.get("src")))
+    return html
+
+
+def _find_col(headers: list[str], *keywords: str) -> int:
+    for idx, h in enumerate(headers):
+        if any(kw in h for kw in keywords):
+            return idx
+    return -1
+
+
+def _parse_class_header_table(table: Any) -> list[dict[str, Any]]:
+    rows = table.find_all("tr")
+    if len(rows) < 2:
+        return []
+    header_cells = [_norm(c.get_text(" ")).lower() for c in rows[0].find_all(["th", "td"])]
+    day_col = _find_col(header_cells, "day")
+    time_col = _find_col(header_cells, "time")
+    code_col = _find_col(header_cells, "course", "unit", "subject", "code")
+    if day_col < 0 or code_col < 0:
+        return []
+    title_col = _find_col(header_cells, "description", "title", "name")
+    type_col = _find_col(header_cells, "type", "class", "session")
+    venue_col = _find_col(header_cells, "venue", "room", "location")
+    weeks_col = _find_col(header_cells, "week")
+
+    parsed: list[dict[str, Any]] = []
+    for tr in rows[1:]:
+        cells = [_norm(c.get_text(" ")) for c in tr.find_all(["td", "th"])]
+        if len(cells) <= max(day_col, code_col):
+            continue
+        day = _norm_day(cells[day_col])
+        codes = extract_course_codes(cells[code_col])
+        if not day or not codes:
+            continue
+        code = codes[0]
+        raw_time = cells[time_col] if 0 <= time_col < len(cells) else ""
+        start_time, end_time = _parse_time_range(raw_time)
+        raw_title = cells[title_col] if 0 <= title_col < len(cells) and title_col != code_col else cells[code_col].replace(code, "").strip(" -:")
+        raw_type = cells[type_col] if 0 <= type_col < len(cells) and type_col != code_col else ""
+        venue = cells[venue_col] if 0 <= venue_col < len(cells) else ""
+        weeks = cells[weeks_col] if 0 <= weeks_col < len(cells) else ""
+        parsed.append(
+            {
+                "course_code": code,
+                "course_title": raw_title,
+                "session_type": _norm_session_type(raw_type),
+                "day": day,
+                "start_time": start_time,
+                "end_time": end_time,
+                "venue": venue,
+                "weeks": weeks,
+            }
+        )
+    return parsed
+
+
+def _parse_class_grid_table(table: Any) -> list[dict[str, Any]]:
+    rows = table.find_all("tr")
+    if len(rows) < 2:
+        return []
+
+    # Locate the header row with time labels
+    slot_starts: list[str] = []
+    slot_ends: list[str] = []
+    header_idx = -1
+    for ri, tr in enumerate(rows[:3]):
+        cells = tr.find_all(["th", "td"])
+        texts = [_norm(c.get_text(" ")) for c in cells]
+        hits = 0
+        starts: list[str] = []
+        ends: list[str] = []
+        for txt in texts:
+            st, en = _parse_time_range(txt)
+            if st:
+                hits += 1
+            starts.append(st)
+            ends.append(en)
+        if hits >= 2:
+            header_idx = ri
+            slot_starts = starts
+            slot_ends = ends
+            break
+
+    if header_idx < 0:
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    for tr in rows[header_idx + 1 :]:
+        cells = tr.find_all(["th", "td"])
+        if not cells:
+            continue
+        day = _norm_day(cells[0].get_text(" "))
+        if not day:
+            continue
+        col_cursor = 1
+        for cell in cells[1:]:
+            try:
+                span = max(1, int(cell.get("colspan") or 1))
+            except ValueError:
+                span = 1
+            text = _norm(cell.get_text(" "))
+            codes = extract_course_codes(text)
+            if codes:
+                start_time = slot_starts[col_cursor] if col_cursor < len(slot_starts) else ""
+                end_idx = col_cursor + span - 1
+                end_time = ""
+                if end_idx < len(slot_ends) and slot_ends[end_idx]:
+                    end_time = slot_ends[end_idx]
+                elif end_idx + 1 < len(slot_starts) and slot_starts[end_idx + 1]:
+                    end_time = slot_starts[end_idx + 1]
+                elif col_cursor < len(slot_ends):
+                    end_time = slot_ends[col_cursor]
+                type_m = _TYPE_TOKEN_RE.search(text)
+                venue_m = _VENUE_TOKEN_RE.search(text.replace(codes[0], ""))
+                parsed.append(
+                    {
+                        "course_code": codes[0],
+                        "course_title": "",
+                        "session_type": _norm_session_type(type_m.group(1)) if type_m else "",
+                        "day": day,
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "venue": venue_m.group(1).upper() if venue_m else "",
+                        "weeks": "",
+                    }
+                )
+            col_cursor += span
+    return parsed
+
+
+def parse_class_timetable_html(html: str) -> list[dict[str, Any]]:
+    """Parse UTAR class timetable HTML (supporting both row tables and weekly grid matrices)."""
+    if not html or not html.strip():
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+
+    for table in soup.find_all("table"):
+        candidates = _parse_class_header_table(table)
+        if not candidates:
+            candidates = _parse_class_grid_table(table)
+        for item in candidates:
+            key = (item["course_code"], item["day"], item["start_time"], item["end_time"], item["venue"])
+            if key not in seen:
+                seen.add(key)
+                results.append(item)
+
+    results.sort(key=lambda r: (_DAY_MAP.get(r["day"].lower(), ("", "", 9))[2], r["start_time"], r["course_code"]))
+    return results
+
+
+def parse_exam_timetable_html(html: str) -> list[dict[str, Any]]:
+    """Parse UTAR final/main examination timetable HTML tables."""
+    if not html or not html.strip():
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        if not rows:
+            continue
+        headers = [_norm(c.get_text(" ")).lower() for c in rows[0].find_all(["th", "td"])]
+        has_header = any(k in " ".join(headers) for k in ("date", "unit", "course", "venue", "seat", "time"))
+        date_col = _find_col(headers, "date") if has_header else -1
+        time_col = _find_col(headers, "time", "session") if has_header else -1
+        code_col = _find_col(headers, "course", "unit", "subject", "code") if has_header else -1
+        title_col = _find_col(headers, "description", "title", "paper", "name") if has_header else -1
+        venue_col = _find_col(headers, "venue", "hall", "room") if has_header else -1
+        seat_col = _find_col(headers, "seat", "table", "desk") if has_header else -1
+
+        data_rows = rows[1:] if has_header else rows
+        for tr in data_rows:
+            cells = [_norm(c.get_text(" ")) for c in tr.find_all(["td", "th"])]
+            if len(cells) < 2:
+                continue
+            row_text = " | ".join(cells)
+            codes = extract_course_codes(cells[code_col] if 0 <= code_col < len(cells) else row_text)
+            if not codes:
+                continue
+            date_raw = cells[date_col] if 0 <= date_col < len(cells) else ""
+            date_iso = _parse_date_iso(date_raw) or _parse_date_iso(row_text)
+            if not date_iso:
+                continue
+            if not date_raw:
+                date_raw = date_iso
+            time_raw = cells[time_col] if 0 <= time_col < len(cells) else ""
+            start_time, end_time = _parse_time_range(time_raw or row_text)
+            if not time_raw:
+                m_rng = _TIME_RANGE_RE.search(row_text)
+                time_raw = m_rng.group(0) if m_rng else ""
+            code = codes[0]
+            course_title = ""
+            if 0 <= title_col < len(cells) and title_col != code_col:
+                course_title = cells[title_col]
+            elif 0 <= code_col < len(cells):
+                course_title = cells[code_col].replace(code, "").strip(" -:")
+            venue = cells[venue_col] if 0 <= venue_col < len(cells) else ""
+            seat = cells[seat_col] if 0 <= seat_col < len(cells) else ""
+
+            key = (code, date_iso, start_time)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(
+                {
+                    "course_code": code,
+                    "course_title": course_title,
+                    "date_iso": date_iso,
+                    "date_raw": date_raw,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "time_raw": time_raw,
+                    "venue": venue,
+                    "seat": seat,
+                }
+            )
+
+    results.sort(key=lambda r: (r["date_iso"], r["start_time"], r["course_code"]))
+    return results
+
+
+def fetch_portal_timetables(client: httpx.Client) -> dict[str, Any]:
+    """Fetch and parse class and final exam timetables using an authenticated portal httpx.Client."""
+    warnings: list[str] = []
+    classes: list[dict[str, Any]] = []
+    exams: list[dict[str, Any]] = []
+
+    try:
+        class_html = _fetch_portal_page_following_frames(client, CLASS_TIMETABLE_URL)
+        classes = parse_class_timetable_html(class_html)
+        if not classes:
+            warnings.append(
+                "No class timetable rows were recognized from UTAR Portal. "
+                "If the portal uses a custom layout, save timetable.html so the parser can be tuned."
+            )
+    except SessionExpiredError:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        warnings.append(f"Could not fetch class timetable: {exc}")
+
+    try:
+        exam_html = _fetch_portal_page_following_frames(client, EXAM_TIMETABLE_URL)
+        exams = parse_exam_timetable_html(exam_html)
+        if not exams:
+            warnings.append(
+                "No final exam timetable rows were found (exams may not be released yet, or layout differed)."
+            )
+    except SessionExpiredError:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        warnings.append(f"Could not fetch exam timetable: {exc}")
+
+    return {
+        "fetched_at": _utc_now_iso(),
+        "classes": classes,
+        "exams": exams,
+        "warnings": warnings,
+    }
+
+
+def load_timetable(library_root: Path) -> dict[str, Any]:
+    path = Path(library_root) / TIMETABLE_REL_PATH
+    if not path.is_file():
+        return {"fetched_at": None, "classes": [], "exams": [], "warnings": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"fetched_at": None, "classes": [], "exams": [], "warnings": []}
+    if not isinstance(raw, dict):
+        return {"fetched_at": None, "classes": [], "exams": [], "warnings": []}
+    return {
+        "fetched_at": raw.get("fetched_at"),
+        "classes": list(raw.get("classes") or []),
+        "exams": list(raw.get("exams") or []),
+        "warnings": list(raw.get("warnings") or []),
+    }
+
+
+def save_timetable(library_root: Path, data: dict[str, Any]) -> None:
+    path = Path(library_root) / TIMETABLE_REL_PATH
+    payload = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    atomic_write_bytes(path, payload.encode("utf-8"))
+
+
+def build_timetable_ics_events(
+    timetable_data: dict[str, Any],
+    kind: str = "all",
+    *,
+    anchor_date: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Convert class and exam timetable entries into ICS event dicts."""
+    mode = (kind or "all").strip().lower()
+    events: list[dict[str, Any]] = []
+    today = (anchor_date or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    if mode in ("all", "classes"):
+        for item in timetable_data.get("classes") or []:
+            day_key = str(item.get("day") or "").lower()
+            day_info = _DAY_MAP.get(day_key)
+            if not day_info:
+                continue
+            _, byday, weekday_idx = day_info
+            days_ahead = (weekday_idx - today.weekday()) % 7
+            first_date = (today + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
+            code = str(item.get("course_code") or "").strip()
+            s_type = str(item.get("session_type") or "").strip()
+            summary = f"{code} ({s_type})" if s_type else code
+            desc_parts = [str(item.get("course_title") or "").strip()]
+            if item.get("weeks"):
+                desc_parts.append(f"Weeks: {item['weeks']}")
+            events.append(
+                {
+                    "date_iso": first_date,
+                    "start_time": str(item.get("start_time") or ""),
+                    "end_time": str(item.get("end_time") or ""),
+                    "summary": summary or "Class",
+                    "description": " · ".join(p for p in desc_parts if p),
+                    "location": str(item.get("venue") or ""),
+                    "rrule": f"FREQ=WEEKLY;BYDAY={byday};COUNT=14",
+                }
+            )
+
+    if mode in ("all", "exams"):
+        for item in timetable_data.get("exams") or []:
+            date_iso = str(item.get("date_iso") or "").strip()
+            if not date_iso:
+                continue
+            code = str(item.get("course_code") or "").strip()
+            title = str(item.get("course_title") or "").strip()
+            summary = f"EXAM: {code} — {title}" if title else f"EXAM: {code}"
+            desc_parts = []
+            if item.get("seat"):
+                desc_parts.append(f"Seat: {item['seat']}")
+            if item.get("time_raw"):
+                desc_parts.append(f"Time: {item['time_raw']}")
+            events.append(
+                {
+                    "date_iso": date_iso,
+                    "start_time": str(item.get("start_time") or ""),
+                    "end_time": str(item.get("end_time") or ""),
+                    "summary": summary,
+                    "description": " · ".join(desc_parts),
+                    "location": str(item.get("venue") or ""),
+                }
+            )
+
+    return events
