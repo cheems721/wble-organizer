@@ -15,6 +15,8 @@ CATEGORIES: tuple[str, ...] = (
     "Others",
 )
 
+PAST_YEAR_CATEGORY = "Past Year Papers"
+
 
 class SessionExpiredError(Exception):
     """Raised when the WBLE Moodle session has expired or redirected to login."""
@@ -45,6 +47,19 @@ class Course(_DictMixin):
     raw_title: str
     folder_name: str
     enabled: bool
+
+
+@dataclass
+class PastYearPaper(_DictMixin):
+    file_id: str
+    course_code: str
+    course_title: str
+    exam_session: str
+    mode: str
+    size_label: str
+    fname: str
+    download_url: str
+    raw_label: str
 
 
 @dataclass

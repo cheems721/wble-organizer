@@ -45,6 +45,17 @@
           <kbd class="nav-kbd" aria-hidden="true">Alt+2</kbd>
         </button>
 
+        <button type="button" class="nav-item" data-view="pastpapers">
+          <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+            <line x1="8" x2="16" y1="13" y2="13"></line>
+            <line x1="8" x2="14" y1="17" y2="17"></line>
+          </svg>
+          <span class="nav-label">Past Year Papers</span>
+          <kbd class="nav-kbd" aria-hidden="true">Alt+3</kbd>
+        </button>
+
         <button type="button" class="nav-item" data-view="sync">
           <svg class="nav-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
@@ -53,7 +64,7 @@
             <path d="M16 16h5v5"></path>
           </svg>
           <span class="nav-label">Sync &amp; History</span>
-          <kbd class="nav-kbd" aria-hidden="true">Alt+3</kbd>
+          <kbd class="nav-kbd" aria-hidden="true">Alt+4</kbd>
         </button>
 
         <button type="button" class="nav-item" data-view="conflicts" id="nav-conflicts">
@@ -115,6 +126,7 @@
         </div>
         <div class="topbar-actions" id="topbar-status-pills">
           <span class="pill pill-muted" id="pill-wble-session">WBLE: Sign in on sync</span>
+          <span class="pill pill-muted" id="pill-portal-session">Portal: Sign in on search</span>
           <span class="pill pill-muted" id="pill-sync-ahead">Setup needed</span>
         </div>
       </header>
@@ -312,7 +324,96 @@
         </details>
       </section>
 
-      <!-- View 3: Sync & History -->
+      <!-- View 3: Past Year Papers -->
+      <section class="view" id="view-pastpapers" aria-label="Past year examination papers">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Download from UTAR Student Intranet</h3>
+              <p class="muted-text">Enter any course code to fetch past year exam PDFs into <code>&lt;Course&gt;/Past Year Papers/</code>. You'll sign in (with Google Authenticator 2FA) inside the app.</p>
+            </div>
+          </div>
+          <div class="pyp-form-row">
+            <div class="field">
+              <label for="input-pyp-code">Course Code</label>
+              <input type="text" id="input-pyp-code" placeholder="UECM1723" autocomplete="off" maxlength="12" aria-describedby="hint-pyp-code">
+              <span class="field-hint" id="hint-pyp-code">Matches enrolled WBLE course folders automatically, or creates a folder for any other code.</span>
+            </div>
+            <div class="field">
+              <label for="select-pyp-level">Level</label>
+              <select id="select-pyp-level">
+                <option value="">All Levels</option>
+                <option value="F">Foundation Studies</option>
+                <option value="B">Bachelor Degree</option>
+                <option value="M">Master Degree</option>
+              </select>
+            </div>
+            <div class="pyp-form-actions">
+              <button type="button" class="btn btn-secondary" id="btn-pyp-search">Search Papers</button>
+              <button type="button" class="btn btn-primary" id="btn-pyp-download-all">
+                <svg class="btn-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="7 10 12 15 17 10"></polyline>
+                  <line x1="12" x2="12" y1="15" y2="3"></line>
+                </svg>
+                <span class="btn-label">Download All</span>
+              </button>
+            </div>
+          </div>
+          <div id="pyp-quick-codes-wrap" class="pyp-quick-wrap hidden">
+            <span class="meta-label">Your courses</span>
+            <div class="chip-group" id="pyp-quick-codes"></div>
+          </div>
+        </div>
+
+        <div class="card hidden" id="pyp-progress-card" role="region" aria-label="Past paper download progress">
+          <div class="card-header">
+            <h3>Download Progress</h3>
+            <span class="badge badge-info" id="pyp-progress-state">Running</span>
+          </div>
+          <ul class="log-list" id="pyp-progress-log" aria-live="polite"></ul>
+        </div>
+
+        <div class="card hidden" id="pyp-results-card">
+          <div class="card-header">
+            <div>
+              <h3 id="pyp-results-title">Available Papers</h3>
+              <p class="muted-text" id="pyp-results-meta"></p>
+            </div>
+            <div class="filter-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-pyp-select-missing">Select Missing</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-pyp-download-selected">Download Selected</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="files-table pyp-table">
+              <colgroup>
+                <col class="col-pyp-check">
+                <col class="col-pyp-session">
+                <col class="col-pyp-mode">
+                <col class="col-pyp-size">
+                <col class="col-pyp-status">
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col"><span class="sr-only">Select</span></th>
+                  <th scope="col">Exam Session</th>
+                  <th scope="col">Mode</th>
+                  <th scope="col">Size</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody id="pyp-results-tbody"></tbody>
+            </table>
+          </div>
+          <div id="pyp-results-empty" class="empty-state hidden">
+            <p class="empty-title">No papers found</p>
+            <p class="empty-desc">Double-check the course code or switch Level to All Levels.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: Sync & History -->
       <section class="view" id="view-sync" aria-label="Sync and version history">
         <div class="card action-banner">
           <div class="action-stats">

@@ -41,7 +41,22 @@ from wble_organizer.manifest import (
     save_courses,
     save_manifest,
 )
-from wble_organizer.models import CATEGORIES, Course, FileLockedError, ManifestEntry, SessionExpiredError
+from wble_organizer.models import (
+    CATEGORIES,
+    PAST_YEAR_CATEGORY,
+    Course,
+    FileLockedError,
+    ManifestEntry,
+    SessionExpiredError,
+)
+from wble_organizer.past_paper import (
+    PAST_PAPER_LEVELS,
+    download_past_papers as pyp_download_past_papers,
+    extract_course_codes,
+    normalize_course_code,
+    resolve_past_paper_course_folder,
+    search_past_papers as pyp_search_past_papers,
+)
 from wble_organizer.paths import (
     atomic_write_bytes,
     ensure_study_path_within_root,
@@ -53,7 +68,10 @@ from wble_organizer.wble_extractor import WBLE_HOST, _fetch_with_redirect_guard,
 from wble_organizer.wble_login import (
     WBLE_HOME_URL,
     build_authenticated_client,
+    build_portal_client,
+    check_portal_session_alive,
     check_session_alive,
+    open_child_portal_login_window,
     open_child_wble_login_window,
     open_wble_login_window,
 )
@@ -188,6 +206,9 @@ class OrganizerApi:
         opener: Callable[[list[str]], Any] | None = None,
         wble_client: httpx.Client | None = None,
         webview_profile_dir: Path | None = None,
+        portal_client_factory: Callable[[dict[str, str], str], httpx.Client] | None = None,
+        portal_login_provider: Callable[[Callable[[dict[str, str], str], None]], bool] | None = None,
+        portal_client: httpx.Client | None = None,
     ) -> None:
         self._settings_path = Path(settings_path) if settings_path is not None else default_settings_path()
         self._webview_profile_dir = (
@@ -197,9 +218,13 @@ class OrganizerApi:
         )
         self._client_factory = client_factory or build_authenticated_client
         self._login_provider = login_provider
+        self._portal_client_factory = portal_client_factory or build_portal_client
+        self._portal_login_provider = portal_login_provider
         self._opener = opener or _default_subprocess_opener
         self._client: httpx.Client | None = wble_client
         self._owns_client = False
+        self._portal_client: httpx.Client | None = portal_client
+        self._owns_portal_client = False
         self._window: Any = None
         self._progress_lock = threading.Lock()
         self._op_lock = threading.Lock()
@@ -446,6 +471,50 @@ class OrganizerApi:
         self._owns_client = True
         return self._client
 
+    def _run_portal_interactive_login(self) -> tuple[dict[str, str], str] | None:
+        auth_holder: dict[str, Any] = {}
+
+        def _on_auth(cookies: dict[str, str], user_agent: str) -> None:
+            auth_holder["cookies"] = cookies
+            auth_holder["user_agent"] = user_agent
+
+        if self._portal_login_provider is not None:
+            ok = bool(self._portal_login_provider(_on_auth))
+        elif self._window is not None:
+            ok = open_child_portal_login_window(
+                on_authenticated=_on_auth,
+                profile_dir=self._webview_profile_dir,
+            )
+        else:
+            raise RuntimeError("Portal 2FA login requires the desktop window.")
+
+        if not ok or "cookies" not in auth_holder:
+            return None
+        return dict(auth_holder["cookies"]), str(auth_holder.get("user_agent") or "")
+
+    def _ensure_portal_client(self) -> httpx.Client | None:
+        if self._portal_client is not None:
+            if check_portal_session_alive(self._portal_client):
+                return self._portal_client
+            if self._owns_portal_client:
+                self._portal_client.close()
+            self._portal_client = None
+            self._owns_portal_client = False
+
+        auth = self._run_portal_interactive_login()
+        if auth is None:
+            return None
+        cookies, user_agent = auth
+        self._portal_client = self._portal_client_factory(cookies, user_agent)
+        self._owns_portal_client = True
+        return self._portal_client
+
+    def _reset_portal_client(self) -> None:
+        if self._owns_portal_client and self._portal_client is not None:
+            self._portal_client.close()
+        self._portal_client = None
+        self._owns_portal_client = False
+
     def _allocate_course_folder(self, raw_title: str, course_id: str, used_lower: set[str]) -> str:
         base = clean_course_folder_name(raw_title) or f"Course {course_id}"
         if base.lower() not in used_lower:
@@ -468,12 +537,14 @@ class OrganizerApi:
     def get_state(self) -> dict[str, Any]:
         """Return current configuration, courses, sync status, and active conflicts."""
         loaded = self._load_local_config()
+        all_categories = [*CATEGORIES, PAST_YEAR_CATEGORY]
         if loaded is None:
             return {
                 "configured": False,
                 "config": None,
                 "default_device_name": _default_device_name(),
                 "courses": [],
+                "suggested_course_codes": [],
                 "sync_status": {
                     "has_remote": False,
                     "has_commits": False,
@@ -484,24 +555,36 @@ class OrganizerApi:
                     "merge_in_progress": False,
                     "last_wble_sync_at": None,
                     "session_active": self._client is not None,
+                    "portal_session_active": self._portal_client is not None,
                 },
                 "active_conflicts_count": 0,
                 "conflicts": [],
-                "categories": list(CATEGORIES),
+                "categories": all_categories,
+                "past_year_category": PAST_YEAR_CATEGORY,
+                "past_year_levels": [{"code": k, "label": v} for k, v in PAST_PAPER_LEVELS.items()],
             }
 
         root, cfg = loaded
         courses = load_courses(root)
         sync_status, conflicts = self._compute_sync_status(root, cfg)
+        sync_status["portal_session_active"] = self._portal_client is not None
+        suggested_codes: dict[str, None] = {}
+        for c in courses:
+            if c.enabled:
+                for code in extract_course_codes(c.raw_title):
+                    suggested_codes[code] = None
         return {
             "configured": True,
             "config": cfg.to_dict(),
             "default_device_name": _default_device_name(),
             "courses": [c.to_dict() for c in courses],
+            "suggested_course_codes": list(suggested_codes.keys()),
             "sync_status": sync_status,
             "active_conflicts_count": len(conflicts),
             "conflicts": conflicts,
-            "categories": list(CATEGORIES),
+            "categories": all_categories,
+            "past_year_category": PAST_YEAR_CATEGORY,
+            "past_year_levels": [{"code": k, "label": v} for k, v in PAST_PAPER_LEVELS.items()],
         }
 
     def pick_library_folder(self) -> dict[str, Any]:
@@ -1114,3 +1197,127 @@ class OrganizerApi:
             data = result.to_dict()
             data["locked_file"] = None
             return data
+
+    def search_past_papers(self, course_code: str, level: str = "") -> dict[str, Any]:
+        """Sign into UTAR Student Intranet (+ 2FA) if needed and search past year papers."""
+        code = normalize_course_code(course_code)
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            client = self._ensure_portal_client()
+            if client is None:
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "message": "UTAR Student Intranet sign-in was cancelled.",
+                }
+            try:
+                papers = pyp_search_past_papers(client, code, level=level)
+            except SessionExpiredError:
+                self._reset_portal_client()
+                raise
+
+            entries = load_manifest(root)
+            courses = load_courses(root)
+            first_title = next((p.course_title for p in papers if p.course_title), "")
+            _, course_folder = resolve_past_paper_course_folder(code, first_title, courses)
+
+            items: list[dict[str, Any]] = []
+            for paper in papers:
+                key = ManifestEntry.make_key(f"pyp:{paper.file_id}")
+                existing = entries.get(key)
+                ignored = bool(existing and existing.deleted)
+                downloaded = False
+                if existing and not existing.deleted:
+                    try:
+                        downloaded = ensure_study_path_within_root(root, existing.relative_path).exists()
+                    except ValueError:
+                        downloaded = False
+                row = paper.to_dict()
+                row["manifest_key"] = key
+                row["already_downloaded"] = downloaded
+                row["ignored"] = ignored
+                items.append(row)
+
+            return {
+                "ok": True,
+                "cancelled": False,
+                "course_code": code,
+                "course_title": first_title,
+                "target_folder": f"{course_folder}/{PAST_YEAR_CATEGORY}",
+                "papers": items,
+            }
+
+    def download_past_papers(
+        self,
+        course_code: str,
+        level: str = "",
+        file_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Download selected (or all) past year papers for `course_code` into `<Course>/Past Year Papers/`."""
+        code = normalize_course_code(course_code)
+        root, _ = self._require_config()
+        if not self._op_lock.acquire(blocking=False):
+            raise RuntimeError("Another library operation or extraction is already running.")
+        try:
+            with self._progress_lock:
+                if self._extract_running:
+                    raise RuntimeError("An extraction is already running.")
+                self._extract_running = True
+                self._extract_progress = [f"Checking UTAR Student Intranet session for {code}..."]
+
+            client = self._ensure_portal_client()
+            if client is None:
+                self._append_progress("UTAR Student Intranet sign-in cancelled.")
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "message": "UTAR Student Intranet sign-in was cancelled.",
+                }
+
+            entries = load_manifest(root)
+            entries, _, _, changed = self._reconcile_preserving_restores(root, entries)
+            if changed:
+                save_manifest(root, entries)
+            courses = load_courses(root)
+            selected = {str(fid).strip() for fid in file_ids if str(fid).strip()} if file_ids is not None else None
+
+            try:
+                summary = pyp_download_past_papers(
+                    client,
+                    code,
+                    root,
+                    entries,
+                    courses,
+                    level=level,
+                    selected_file_ids=selected,
+                    on_progress=self._append_progress,
+                )
+            except SessionExpiredError:
+                self._reset_portal_client()
+                raise
+            finally:
+                save_manifest(root, entries)
+
+            target_folder = ""
+            if summary.new_files:
+                parts = summary.new_files[0].split("/")
+                target_folder = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
+            else:
+                _, folder = resolve_past_paper_course_folder(code, "", courses)
+                target_folder = f"{folder}/{PAST_YEAR_CATEGORY}"
+
+            return {
+                "ok": True,
+                "cancelled": False,
+                "course_code": code,
+                "target_folder": target_folder,
+                "downloaded": summary.downloaded,
+                "skipped": summary.skipped,
+                "new_files": summary.new_files,
+                "warnings": summary.warnings,
+                "progress": list(self._extract_progress),
+            }
+        finally:
+            with self._progress_lock:
+                self._extract_running = False
+            self._op_lock.release()

@@ -15,6 +15,12 @@ import httpx
 import webview
 
 from wble_organizer.models import SessionExpiredError
+from wble_organizer.past_paper import (
+    PAST_PAPER_INDEX_URL,
+    PORTAL_HOME_URL,
+    PORTAL_HOST,
+    is_portal_logged_in_html,
+)
 from wble_organizer.wble_extractor import WBLE_HOST
 from wble_organizer.wble_parser import is_logged_in_html, parse_enrolled_courses
 
@@ -29,14 +35,33 @@ _LOGIN_DOM_CHECK_JS = (
     "!document.querySelector('form#login, form[action*=\"login/index.php\"] input[type=\"password\"]')"
     ")"
 )
+_PORTAL_DOM_CHECK_JS = (
+    "(function() {"
+    "  function hasLogout(doc) {"
+    "    if (!doc) return false;"
+    "    if (doc.querySelector('input[type=\"password\"], input[name=\"otp\"]')) return false;"
+    "    return Boolean(doc.querySelector('a[href*=\"intranetLogout.jsp\"], [onclick*=\"intranetLogout.jsp\"]'));"
+    "  }"
+    "  if (hasLogout(document)) return true;"
+    "  var frames = document.querySelectorAll('frame, iframe');"
+    "  for (var i = 0; i < frames.length; i++) {"
+    "    try { if (hasLogout(frames[i].contentDocument)) return true; } catch (_e) {}"
+    "  }"
+    "  return false;"
+    "})()"
+)
 
 __all__ = [
+    "PORTAL_HOME_URL",
     "WBLE_HOME_URL",
     "WBLE_LOGIN_URL",
     "build_authenticated_client",
+    "build_portal_client",
+    "check_portal_session_alive",
     "check_session_alive",
     "cookies_from_webview",
     "js_fetch_resource_bytes",
+    "open_child_portal_login_window",
     "open_child_wble_login_window",
     "open_wble_login_window",
     "parse_enrolled_courses",
@@ -70,12 +95,12 @@ def cookies_from_webview(raw_cookies: list[Any]) -> dict[str, str]:
     return cookies
 
 
-def build_authenticated_client(
+def _build_scoped_client(
+    host: str,
     cookies: dict[str, str],
     user_agent: str,
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
-    """Create an httpx.Client with WBLE-scoped HTTPS-only session cookies and browser User-Agent."""
     jar = httpx.Cookies()
     for name, value in cookies.items():
         jar.jar.set_cookie(
@@ -85,7 +110,7 @@ def build_authenticated_client(
                 value=value,
                 port=None,
                 port_specified=False,
-                domain=WBLE_HOST,
+                domain=host,
                 domain_specified=True,
                 domain_initial_dot=False,
                 path="/",
@@ -107,6 +132,24 @@ def build_authenticated_client(
         timeout=30.0,
         transport=transport,
     )
+
+
+def build_authenticated_client(
+    cookies: dict[str, str],
+    user_agent: str,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """Create an httpx.Client with WBLE-scoped HTTPS-only session cookies and browser User-Agent."""
+    return _build_scoped_client(WBLE_HOST, cookies, user_agent, transport=transport)
+
+
+def build_portal_client(
+    cookies: dict[str, str],
+    user_agent: str,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """Create an httpx.Client with UTAR Student Intranet HTTPS-only session cookies."""
+    return _build_scoped_client(PORTAL_HOST, cookies, user_agent, transport=transport)
 
 
 def check_session_alive(client: httpx.Client) -> bool:
@@ -134,6 +177,28 @@ def check_session_alive(client: httpx.Client) -> bool:
             return False
         return is_logged_in_html(resp.text)
 
+    return False
+
+
+def check_portal_session_alive(client: httpx.Client) -> bool:
+    """Return True when the client still has an active UTAR Student Intranet session."""
+    current_url = PAST_PAPER_INDEX_URL
+    for _ in range(_MAX_SESSION_REDIRECT_HOPS + 1):
+        parsed = urlparse(current_url)
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != PORTAL_HOST.lower():
+            return False
+        if "login" in parsed.path.lower() and "intranetlogout" not in parsed.path.lower():
+            return False
+        try:
+            resp = client.get(current_url, follow_redirects=False)
+        except httpx.HTTPError:
+            return False
+        if 300 <= resp.status_code < 400 and "location" in resp.headers:
+            current_url = urljoin(current_url, resp.headers["location"].strip())
+            continue
+        if resp.status_code >= 400:
+            return False
+        return is_portal_logged_in_html(resp.content.decode("windows-1252", errors="replace"))
     return False
 
 
@@ -212,19 +277,25 @@ def js_fetch_resource_bytes(window: Any, url: str, timeout: float = 30.0) -> byt
 def _create_login_window_and_poller(
     on_authenticated: Callable[[dict[str, str], str], None],
     poll_interval_seconds: float,
+    *,
+    title: str = "WBLE Organizer - UTAR Login",
+    start_url: str = WBLE_LOGIN_URL,
+    target_host: str = WBLE_HOST,
+    dom_check_js: str = _LOGIN_DOM_CHECK_JS,
+    excluded_path_substring: str = "/login/index.php",
 ) -> tuple[threading.Event, threading.Event, list[BaseException], Callable[[], None]]:
     closed = threading.Event()
     authenticated = threading.Event()
     auth_errors: list[BaseException] = []
 
     window = webview.create_window(
-        "WBLE Organizer - UTAR Login",
-        WBLE_LOGIN_URL,
+        title,
+        start_url,
         width=1024,
         height=768,
     )
     if window is None:
-        raise RuntimeError("Failed to create WebView2 login window.")
+        raise RuntimeError(f"Failed to create WebView2 login window for {target_host}.")
 
     def _mark_closed(*_args: Any) -> None:
         closed.set()
@@ -242,12 +313,15 @@ def _create_login_window_and_poller(
                 try:
                     current_url = window.get_current_url() or ""
                     parsed = urlparse(current_url)
-                    on_wble_host = (
+                    on_target_host = (
                         parsed.scheme.lower() == "https"
-                        and (parsed.hostname or "").lower() == WBLE_HOST.lower()
+                        and (parsed.hostname or "").lower() == target_host.lower()
                     )
-                    off_login_page = "/login/index.php" not in parsed.path.lower()
-                    if on_wble_host and off_login_page and bool(window.evaluate_js(_LOGIN_DOM_CHECK_JS)):
+                    off_login_page = (
+                        not excluded_path_substring
+                        or excluded_path_substring not in parsed.path.lower()
+                    )
+                    if on_target_host and off_login_page and bool(window.evaluate_js(dom_check_js)):
                         cookies = cookies_from_webview(window.get_cookies())
                         user_agent = str(window.evaluate_js("navigator.userAgent") or "")
                         matched_auth = (cookies, user_agent)
@@ -286,6 +360,34 @@ def open_child_wble_login_window(
     closed, authenticated, auth_errors, poll_fn = _create_login_window_and_poller(
         on_authenticated,
         poll_interval_seconds,
+    )
+    poller = threading.Thread(target=poll_fn, daemon=True)
+    poller.start()
+    closed.wait()
+    poller.join(timeout=2.0)
+
+    if auth_errors:
+        raise auth_errors[0]
+    return authenticated.is_set()
+
+
+def open_child_portal_login_window(
+    on_authenticated: Callable[[dict[str, str], str], None],
+    poll_interval_seconds: float = 0.5,
+    profile_dir: Path | None = None,
+) -> bool:
+    """Open a child WebView2 UTAR Student Intranet login (+ 2FA) window on the live pywebview loop."""
+    if profile_dir is not None:
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
+
+    closed, authenticated, auth_errors, poll_fn = _create_login_window_and_poller(
+        on_authenticated,
+        poll_interval_seconds,
+        title="WBLE Organizer - UTAR Student Intranet Login (2FA)",
+        start_url=PORTAL_HOME_URL,
+        target_host=PORTAL_HOST,
+        dom_check_js=_PORTAL_DOM_CHECK_JS,
+        excluded_path_substring="",
     )
     poller = threading.Thread(target=poll_fn, daemon=True)
     poller.start()

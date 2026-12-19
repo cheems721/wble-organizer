@@ -1523,8 +1523,57 @@ select:focus-visible {
   border: 1px solid var(--border-subtle);
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.pyp-form-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.3fr) minmax(160px, 0.8fr) auto;
+  align-items: start;
+  gap: 12px;
+}
+
+.pyp-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 22px;
+}
+
+.pyp-quick-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.pyp-table col.col-pyp-check { width: 46px; }
+.pyp-table col.col-pyp-session { width: 40%; }
+.pyp-table col.col-pyp-mode { width: 22%; }
+.pyp-table col.col-pyp-size { width: 12%; }
+.pyp-table col.col-pyp-status { width: 20%; }
+
 /* Responsive breakpoints */
 @media (max-width: 960px) {
+  .pyp-form-row {
+    grid-template-columns: 1fr;
+  }
+
+  .pyp-form-actions {
+    padding-top: 0;
+  }
   .app-shell {
     grid-template-columns: 1fr;
   }

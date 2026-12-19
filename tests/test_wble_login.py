@@ -528,3 +528,87 @@ def test_https_only_secure_cookies_and_redirect_guards(monkeypatch: pytest.Monke
     assert ok is True
     assert fake_win.calls >= 2
     assert captured_auth == [({"MoodleSession": "https-only"}, "TestEdge/1.0")]
+
+
+def test_portal_client_session_check_and_child_login_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wble_organizer.past_paper import PORTAL_HOME_URL, PORTAL_HOST
+    from wble_organizer.wble_login import (
+        build_portal_client,
+        check_portal_session_alive,
+        open_child_portal_login_window,
+    )
+
+    seen_cookie: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_cookie.append(req.headers.get("cookie", ""))
+        if str(req.url).startswith(f"https://{PORTAL_HOST}/"):
+            return httpx.Response(
+                200,
+                text='<span onClick="logout(\'https://portal.utar.edu.my/intranetLogout.jsp\')">Out</span>',
+            )
+        return httpx.Response(200, text="external")
+
+    with build_portal_client({"JSESSIONID": "p-tok"}, "EdgePortal/1", transport=httpx.MockTransport(handler)) as pc:
+        assert check_portal_session_alive(pc) is True
+        assert "JSESSIONID=p-tok" in seen_cookie[0]
+        pc.get("https://evil.example/")
+        assert seen_cookie[1] == ""
+
+    def expired_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": f"https://{PORTAL_HOST}/login.jsp"})
+
+    with build_portal_client({"JSESSIONID": "old"}, "EdgePortal/1", transport=httpx.MockTransport(expired_handler)) as pc:
+        assert check_portal_session_alive(pc) is False
+
+    class FakeEvent:
+        def __init__(self, initially_set: bool) -> None:
+            self._ev = threading.Event()
+            if initially_set:
+                self._ev.set()
+            self._handlers = []
+
+        def set(self) -> None:
+            self._ev.set()
+            for h in list(self._handlers):
+                h()
+
+        def is_set(self) -> bool:
+            return self._ev.is_set()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            return self._ev.wait(timeout)
+
+        def __iadd__(self, h):
+            self._handlers.append(h)
+            return self
+
+    class FakePortalWindow:
+        def __init__(self) -> None:
+            self.events = SimpleNamespace(loaded=FakeEvent(True), closed=FakeEvent(False))
+
+        def get_current_url(self) -> str:
+            return PORTAL_HOME_URL
+
+        def evaluate_js(self, script: str, callback=None):
+            return "EdgePortal/1" if "navigator.userAgent" in script else True
+
+        def get_cookies(self) -> list[SimpleCookie]:
+            return [_make_cookie("JSESSIONID", "portal-cookie", domain=PORTAL_HOST)]
+
+        def destroy(self) -> None:
+            self.events.closed.set()
+
+    created_urls: list[str] = []
+
+    def fake_create(_title: str, url: str, **_kw):
+        created_urls.append(url)
+        return FakePortalWindow()
+
+    monkeypatch.setattr("wble_organizer.wble_login.webview", SimpleNamespace(create_window=fake_create))
+    auth: list[tuple[dict[str, str], str]] = []
+    ok = open_child_portal_login_window(lambda c, ua: auth.append((c, ua)), poll_interval_seconds=0.01)
+    assert ok is True
+    assert created_urls == [PORTAL_HOME_URL]
+    assert auth == [({"JSESSIONID": "portal-cookie"}, "EdgePortal/1")]
+

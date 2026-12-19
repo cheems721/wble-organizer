@@ -15,6 +15,10 @@
       title: "Files & Organize",
       subtitle: "Find, open in Edge, re-categorize, or ignore files across all courses and subfolders.",
     },
+    pastpapers: {
+      title: "Past Year Papers",
+      subtitle: "Search and download UTAR Student Intranet exam papers straight into each course folder.",
+    },
     sync: {
       title: "Sync & History",
       subtitle: "Keep your laptop and home PC in sync and restore any earlier version safely.",
@@ -44,7 +48,9 @@
     searchTimer: null,
     syncBusy: false,
     renderedLogCount: 0,
-    dirty: { courses: true, files: true, sync: true, conflicts: true },
+    renderedPypLogCount: 0,
+    pypSearchResult: null,
+    dirty: { courses: true, files: true, pastpapers: true, sync: true, conflicts: true },
   };
 
   function byId(id) {
@@ -327,6 +333,7 @@
   function markAllViewsDirty() {
     state.dirty.courses = true;
     state.dirty.files = true;
+    state.dirty.pastpapers = true;
     state.dirty.sync = true;
     state.dirty.conflicts = true;
   }
@@ -362,6 +369,8 @@
           state.dirty.files = false;
         }
       }
+    } else if (viewName === "pastpapers" && state.dirty.pastpapers) {
+      renderPastPapersView();
     } else if (viewName === "sync") {
       if (state.dirty.sync) {
         if (state.appState && state.appState.configured) {
@@ -426,6 +435,12 @@
     sessionPill.textContent = sync.session_active ? "WBLE: Connected" : "WBLE: Sign in on sync";
     sessionPill.className = "pill " + (sync.session_active ? "pill-info" : "pill-muted");
 
+    const portalPill = byId("pill-portal-session");
+    if (portalPill) {
+      portalPill.textContent = sync.portal_session_active ? "Portal: Connected" : "Portal: Sign in on search";
+      portalPill.className = "pill " + (sync.portal_session_active ? "pill-info" : "pill-muted");
+    }
+
     const aheadPill = byId("pill-sync-ahead");
     if (!configured) {
       aheadPill.textContent = "Setup needed";
@@ -456,6 +471,12 @@
     if (!state.syncBusy) {
       byId("btn-sync-wble").disabled = !configured;
       byId("btn-sync-now").disabled = !configured;
+      if (byId("btn-pyp-search")) {
+        byId("btn-pyp-search").disabled = !configured;
+      }
+      if (byId("btn-pyp-download-all")) {
+        byId("btn-pyp-download-all").disabled = !configured;
+      }
     }
   }
 
@@ -1149,6 +1170,8 @@
         renderFilesTable();
         state.dirty.files = false;
       }
+    } else if (state.activeView === "pastpapers") {
+      renderPastPapersView();
     } else if (state.activeView === "sync") {
       if (state.appState.configured) {
         await loadHistoryView();
@@ -1625,6 +1648,227 @@
     }
   }
 
+  function renderPastPapersView() {
+    const app = state.appState;
+    const codes = (app && app.suggested_course_codes) || [];
+    const wrap = byId("pyp-quick-codes-wrap");
+    const chipBox = byId("pyp-quick-codes");
+    if (wrap && chipBox) {
+      wrap.classList.toggle("hidden", codes.length === 0);
+      const frag = document.createDocumentFragment();
+      codes.forEach(function (code) {
+        frag.appendChild(
+          el("button", {
+            className: "chip",
+            text: code,
+            attrs: { type: "button", "data-pyp-code": code },
+          })
+        );
+      });
+      chipBox.replaceChildren(frag);
+    }
+
+    const res = state.pypSearchResult;
+    const card = byId("pyp-results-card");
+    if (!res || !res.ok) {
+      card.classList.add("hidden");
+      state.dirty.pastpapers = false;
+      return;
+    }
+
+    card.classList.remove("hidden");
+    const papers = res.papers || [];
+    byId("pyp-results-title").textContent =
+      res.course_code + (res.course_title ? " — " + res.course_title : "");
+    byId("pyp-results-meta").textContent =
+      papers.length + (papers.length === 1 ? " paper found" : " papers found") +
+      " · Saves to " + (res.target_folder || res.course_code + "/Past Year Papers");
+
+    const tbody = byId("pyp-results-tbody");
+    const emptyEl = byId("pyp-results-empty");
+    emptyEl.classList.toggle("hidden", papers.length > 0);
+    const frag = document.createDocumentFragment();
+    papers.forEach(function (paper, idx) {
+      const statusBadge = paper.ignored
+        ? el("span", { className: "badge badge-muted", text: "Ignored" })
+        : paper.already_downloaded
+          ? el("span", { className: "badge badge-success", text: "Downloaded" })
+          : el("span", { className: "badge badge-info", text: "Ready" });
+
+      const cb = el("input", {
+        attrs: {
+          type: "checkbox",
+          class: "pyp-select-cb",
+          "data-file-id": paper.file_id,
+          "aria-label": "Select " + (paper.exam_session || paper.fname || paper.file_id),
+        },
+      });
+      cb.checked = !paper.already_downloaded && !paper.ignored;
+      cb.disabled = Boolean(paper.ignored);
+
+      frag.appendChild(
+        el("tr", { className: paper.already_downloaded ? "" : (paper.ignored ? "course-disabled" : "") }, [
+          el("td", null, [cb]),
+          el("td", null, [
+            el("div", { className: "file-primary", text: paper.exam_session || paper.fname || ("Paper " + (idx + 1)) }),
+            el("div", { className: "file-subpath", text: paper.fname || paper.file_id }),
+          ]),
+          el("td", { text: paper.mode || "—" }),
+          el("td", { className: "tabular-num", text: paper.size_label || "—" }),
+          el("td", null, [statusBadge]),
+        ])
+      );
+    });
+    tbody.replaceChildren(frag);
+    state.dirty.pastpapers = false;
+  }
+
+  function renderPypProgressLog(messages, running, reset) {
+    const card = byId("pyp-progress-card");
+    const logEl = byId("pyp-progress-log");
+    const badge = byId("pyp-progress-state");
+    card.classList.remove("hidden");
+    badge.textContent = running ? "Running" : "Done";
+    badge.className = "badge " + (running ? "badge-info" : "badge-success");
+    const list = messages || [];
+    if (reset || list.length < state.renderedPypLogCount) {
+      logEl.replaceChildren();
+      state.renderedPypLogCount = 0;
+    }
+    if (list.length > state.renderedPypLogCount) {
+      const frag = document.createDocumentFragment();
+      for (let i = state.renderedPypLogCount; i < list.length; i += 1) {
+        frag.appendChild(el("li", { text: list[i] }));
+      }
+      logEl.appendChild(frag);
+      state.renderedPypLogCount = list.length;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  }
+
+  async function handlePypSearch() {
+    const codeInput = byId("input-pyp-code");
+    const code = (codeInput.value || "").trim().toUpperCase();
+    const level = byId("select-pyp-level").value || "";
+    if (!code) {
+      showToast("Enter a course code first (for example: UECM1723).", "warning");
+      codeInput.focus();
+      return;
+    }
+    codeInput.value = code;
+    const btn = byId("btn-pyp-search");
+    setButtonLoading(btn, true, "Searching...", "Search Papers");
+    try {
+      const res = await api().search_past_papers(code, level);
+      if (res.cancelled) {
+        showToast(res.message || "Portal sign-in was cancelled.", "warning");
+      } else {
+        state.pypSearchResult = res;
+        renderPastPapersView();
+        showToast(
+          "Found " + ((res.papers || []).length) + " past year paper(s) for " + res.course_code + ".",
+          "success"
+        );
+      }
+      await refreshState();
+    } catch (err) {
+      showToast("Past paper search failed: " + formatError(err), "danger");
+    } finally {
+      setButtonLoading(btn, false, "Searching...", "Search Papers");
+    }
+  }
+
+  async function handlePypDownload(fileIds) {
+    const codeInput = byId("input-pyp-code");
+    const code = (codeInput.value || "").trim().toUpperCase();
+    const level = byId("select-pyp-level").value || "";
+    if (!code) {
+      showToast("Enter a course code first (for example: UECM1723).", "warning");
+      codeInput.focus();
+      return;
+    }
+    codeInput.value = code;
+    const btnAll = byId("btn-pyp-download-all");
+    const btnSel = byId("btn-pyp-download-selected");
+    state.syncBusy = true;
+    setButtonLoading(btnAll, true, "Downloading...", "Download All");
+    if (btnSel) {
+      btnSel.disabled = true;
+    }
+    renderPypProgressLog(["Starting download for " + code + "..."], true, true);
+
+    let pollActive = true;
+    let pollTimer = null;
+    async function pollOnce() {
+      if (!pollActive) {
+        return;
+      }
+      try {
+        const prog = await api().get_extract_progress();
+        if (pollActive && prog && prog.messages) {
+          renderPypProgressLog(prog.messages, prog.running, false);
+        }
+      } catch (_ignored) {
+        // Ignore transient polling read errors while downloading
+      } finally {
+        if (pollActive) {
+          pollTimer = setTimeout(pollOnce, 400);
+        }
+      }
+    }
+    pollTimer = setTimeout(pollOnce, 400);
+
+    try {
+      const res = await api().download_past_papers(code, level, fileIds);
+      pollActive = false;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+      }
+      if (res.progress) {
+        renderPypProgressLog(res.progress, false, false);
+      }
+      const badge = byId("pyp-progress-state");
+      if (res.cancelled) {
+        badge.textContent = "Cancelled";
+        badge.className = "badge badge-warning";
+        showToast(res.message || "Portal sign-in was cancelled.", "warning");
+      } else {
+        badge.textContent = "Done";
+        badge.className = "badge badge-success";
+        showToast(
+          "Saved " + (res.downloaded || 0) + " paper(s) into " + res.target_folder + " (" + (res.skipped || 0) + " skipped).",
+          res.warnings && res.warnings.length > 0 ? "warning" : "success"
+        );
+        if (
+          state.pypSearchResult &&
+          state.pypSearchResult.course_code === code &&
+          (!res.warnings || res.warnings.length === 0)
+        ) {
+          state.pypSearchResult.papers.forEach(function (p) {
+            if (!p.ignored && (fileIds === null || fileIds.indexOf(p.file_id) !== -1)) {
+              p.already_downloaded = true;
+            }
+          });
+        }
+      }
+    } catch (err) {
+      pollActive = false;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+      }
+      byId("pyp-progress-state").textContent = "Failed";
+      byId("pyp-progress-state").className = "badge badge-danger";
+      showToast("Download failed: " + formatError(err), "danger");
+    } finally {
+      state.syncBusy = false;
+      setButtonLoading(btnAll, false, "Downloading...", "Download All");
+      if (btnSel) {
+        btnSel.disabled = false;
+      }
+      await refreshState();
+    }
+  }
+
   function wireEvents() {
     document.querySelectorAll(".nav-item").forEach(function (btn) {
       btn.addEventListener("click", function () {
@@ -1732,6 +1976,49 @@
     byId("btn-refresh-history").addEventListener("click", loadHistoryView);
     byId("btn-complete-merge").addEventListener("click", handleCompleteMerge);
 
+    byId("btn-pyp-search").addEventListener("click", handlePypSearch);
+    byId("btn-pyp-download-all").addEventListener("click", function () {
+      handlePypDownload(null);
+    });
+    byId("btn-pyp-download-selected").addEventListener("click", function () {
+      const ids = Array.prototype.slice
+        .call(document.querySelectorAll(".pyp-select-cb:checked"))
+        .map(function (cb) {
+          return cb.getAttribute("data-file-id");
+        })
+        .filter(Boolean);
+      if (ids.length === 0) {
+        showToast("Select at least one paper to download.", "warning");
+        return;
+      }
+      handlePypDownload(ids);
+    });
+    byId("btn-pyp-select-missing").addEventListener("click", function () {
+      const papers = (state.pypSearchResult && state.pypSearchResult.papers) || [];
+      const missingIds = {};
+      papers.forEach(function (p) {
+        if (!p.already_downloaded && !p.ignored) {
+          missingIds[p.file_id] = true;
+        }
+      });
+      document.querySelectorAll(".pyp-select-cb").forEach(function (cb) {
+        cb.checked = Boolean(missingIds[cb.getAttribute("data-file-id")]);
+      });
+    });
+    byId("pyp-quick-codes").addEventListener("click", function (ev) {
+      const chip = ev.target && ev.target.closest ? ev.target.closest("button[data-pyp-code]") : null;
+      if (chip) {
+        byId("input-pyp-code").value = chip.getAttribute("data-pyp-code") || "";
+        byId("input-pyp-code").focus();
+      }
+    });
+    byId("input-pyp-code").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        handlePypSearch();
+      }
+    });
+
     byId("btn-move-cancel").addEventListener("click", function () {
       closeMoveModal(false);
     });
@@ -1792,7 +2079,13 @@
         return;
       }
       if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-        const viewByKey = { "1": "courses", "2": "files", "3": "sync", "4": "conflicts" };
+        const viewByKey = {
+          "1": "courses",
+          "2": "files",
+          "3": "pastpapers",
+          "4": "sync",
+          "5": "conflicts",
+        };
         if (viewByKey[ev.key]) {
           ev.preventDefault();
           switchView(viewByKey[ev.key], true);

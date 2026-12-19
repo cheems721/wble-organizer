@@ -792,3 +792,89 @@ def test_api_case_only_rename_folder_allocation_and_security_guards(
     finally:
         client.close()
 
+
+def test_api_search_and_download_past_year_papers_end_to_end(tmp_path: Path) -> None:
+    from wble_organizer.models import PAST_YEAR_CATEGORY, Course
+    from wble_organizer.manifest import save_courses
+    from wble_organizer.past_paper import PAST_PAPER_SEARCH_URL, PORTAL_HOST
+
+    lib = tmp_path / "Library"
+    settings = tmp_path / "settings.json"
+    logout_bar = '<span onClick="logout(\'https://portal.utar.edu.my/intranetLogout.jsp\')">Out</span>'
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "index.jsp" in u:
+            return httpx.Response(200, text=f"<html><body>{logout_bar}</body></html>")
+        if u == PAST_PAPER_SEARCH_URL:
+            body = req.content.decode("utf-8")
+            if "UECM1723" in body:
+                html = (
+                    f"<html><body>{logout_bar}<table class='tblblue'>"
+                    "<tr><td><a href='#' onclick=\"mypopup('downloadFile.jsp?text=2001.pdf&fname=UECM1723_DECEMBER2025','yes')\">"
+                    "UECM1723-MATH TECH DECEMBER 2025 EXAM - FULL TIME BACHELOR PAPER (310KB)</a></td></tr>"
+                    "</table></body></html>"
+                )
+            else:
+                html = (
+                    f"<html><body>{logout_bar}<table class='tblblue'>"
+                    "<tr><td><a href='#' onclick=\"mypopup('downloadFile.jsp?text=3001.pdf&fname=UBAF1163_APRIL2017','yes')\">"
+                    "UBAF1163-ACCOUNTING APRIL 2017 EXAM - FULL TIME (100KB)</a></td></tr>"
+                    "<tr><td><a href='#' onclick=\"mypopup('downloadFile.jsp?text=3002.pdf&fname=UBAF1163_APRIL2017','yes')\">"
+                    "UBAF1163-ACCOUNTING APRIL 2017 EXAM - PART TIME (100KB)</a></td></tr>"
+                    "</table></body></html>"
+                )
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        if "downloadFile.jsp" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 exam", headers={"content-type": "application/pdf"})
+        raise AssertionError(f"Unexpected portal request: {req.method} {u}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as portal_client:
+        api = OrganizerApi(
+            settings_path=settings,
+            portal_client=portal_client,
+            portal_login_provider=lambda cb: False,
+        )
+        api.configure_library(str(lib), "Laptop", "")
+        save_courses(lib, [Course("16240", "UECM1723 / UECM1733 Math Tech", "UECM1723 Math", True)])
+
+        state = api.get_state()
+        assert "UECM1723" in state["suggested_course_codes"]
+        assert "UECM1733" in state["suggested_course_codes"]
+        assert PAST_YEAR_CATEGORY in state["categories"]
+        assert state["sync_status"]["portal_session_active"] is True
+
+        search_res = api.search_past_papers("uecm1723")
+        assert search_res["ok"] is True
+        assert search_res["target_folder"] == f"UECM1723 Math/{PAST_YEAR_CATEGORY}"
+        assert len(search_res["papers"]) == 1
+        assert search_res["papers"][0]["already_downloaded"] is False
+
+        dl_res = api.download_past_papers("UECM1723")
+        assert dl_res["ok"] is True
+        assert dl_res["downloaded"] == 1
+        saved_pdf = lib / "UECM1723 Math" / PAST_YEAR_CATEGORY / "UECM1723_DECEMBER2025_FULL_TIME.pdf"
+        assert saved_pdf.read_bytes() == b"%PDF-1.4 exam"
+
+        # Non-enrolled course creates its own top-level folder and disambiguates FULL TIME vs PART TIME
+        dl_other = api.download_past_papers("UBAF1163")
+        assert dl_other["downloaded"] == 2
+        assert any("FULL_TIME.pdf" in p for p in dl_other["new_files"])
+        assert any("PART_TIME.pdf" in p for p in dl_other["new_files"])
+
+        files_view = api.list_files(category=PAST_YEAR_CATEGORY)
+        assert len(files_view["files"]) == 3
+
+        # Delete & ignore stays marked ignored in subsequent search
+        api.delete_file(saved_pdf.relative_to(lib).as_posix())
+        after_del = api.search_past_papers("UECM1723")
+        assert after_del["papers"][0]["ignored"] is True
+
+    # Cancelled portal login returns cancelled=True cleanly
+    cancel_api = OrganizerApi(settings_path=tmp_path / "c.json", portal_login_provider=lambda _cb: False)
+    cancel_api.configure_library(str(tmp_path / "CLib"), "Laptop", "")
+    assert cancel_api.search_past_papers("UECM1723")["cancelled"] is True
+    assert cancel_api.download_past_papers("UECM1723")["cancelled"] is True
+    assert PORTAL_HOST == "portal.utar.edu.my"
+
+

@@ -9,7 +9,14 @@ import os
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from wble_organizer.models import CATEGORIES, Course, FileLockedError, LibraryFile, ManifestEntry
+from wble_organizer.models import (
+    CATEGORIES,
+    PAST_YEAR_CATEGORY,
+    Course,
+    FileLockedError,
+    LibraryFile,
+    ManifestEntry,
+)
 from wble_organizer.paths import (
     atomic_write_bytes,
     ensure_study_path_within_root,
@@ -151,7 +158,8 @@ def save_courses(library_root: Path, courses: list[Course]) -> None:
 
 def _apply_reconciled_move(entry: ManifestEntry, new_rel: str, now_iso: str) -> ManifestEntry:
     parts = new_rel.split("/")
-    category = parts[1] if len(parts) >= 3 and parts[1] in CATEGORIES else entry.category
+    valid_categories = (*CATEGORIES, PAST_YEAR_CATEGORY)
+    category = parts[1] if len(parts) >= 3 and parts[1] in valid_categories else entry.category
     return _clone_entry(
         entry,
         relative_path=new_rel,
