@@ -495,8 +495,143 @@ def _merge_exam_record(existing: dict[str, Any], candidate: dict[str, Any]) -> d
     return merged
 
 
+def _parse_duration_minutes(text: str) -> int:
+    raw = (text or "").strip().lower()
+    if not raw:
+        return 0
+    total = 0
+    m_dec_hr = re.match(r"^(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b", raw)
+    if m_dec_hr and "min" not in raw:
+        return int(round(float(m_dec_hr.group(1)) * 60))
+    m_hr = re.search(r"(\d+)\s*(?:hours?|hrs?|h)\b", raw)
+    if m_hr:
+        total += int(m_hr.group(1)) * 60
+    m_min = re.search(r"(\d+)\s*(?:minutes?|mins?|m)\b", raw)
+    if m_min:
+        total += int(m_min.group(1))
+    return total
+
+
+def _add_minutes_to_hhmm(start_hhmm: str, minutes: int) -> str:
+    if not start_hhmm or minutes <= 0:
+        return ""
+    m = re.match(r"^(\d{2}):(\d{2})$", start_hhmm)
+    if not m:
+        return ""
+    dt = datetime(2000, 1, 1, int(m.group(1)), int(m.group(2))) + timedelta(minutes=minutes)
+    return dt.strftime("%H:%M")
+
+
+def _format_12h(hhmm: str) -> str:
+    m = re.match(r"^(\d{2}):(\d{2})$", (hhmm or "").strip())
+    if not m:
+        return ""
+    hour = int(m.group(1))
+    minute = int(m.group(2))
+    suffix = "AM" if hour < 12 else "PM"
+    disp_hour = hour % 12 or 12
+    return f"{disp_hour}:{minute:02d} {suffix}"
+
+
+def _parse_tblexam_venue_cell(raw: str) -> tuple[str, str]:
+    text = _norm(raw)
+    if not text:
+        return "", ""
+    m = re.match(r"^([A-Z0-9][A-Z0-9\s\-/]+?)\s*\(([^)]+)\)", text)
+    if m:
+        return _norm(m.group(1)), _norm(m.group(2))
+    cleaned = re.sub(r"\bU\d+[A-Z0-9\-]*\b", "", text).strip(" ,;-")
+    return _norm(cleaned), ""
+
+
+def _parse_utar_tblexam(table: Any) -> list[dict[str, Any]]:
+    """Parse UTAR `table.tblexam` multi-row exam blocks (date/time/title/duration + venue/seat rows)."""
+    rows = _direct_table_rows(table)
+    if not rows:
+        return []
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    room_seats: list[tuple[str, str]] = []
+
+    def _flush() -> None:
+        nonlocal current, room_seats
+        if current is None:
+            return
+        rooms = [r for r, _ in room_seats if r]
+        if len(rooms) == 1:
+            current["venue"] = rooms[0]
+            current["seat"] = room_seats[0][1]
+        elif len(rooms) > 1:
+            current["venue"] = ", ".join(rooms)
+            current["seat"] = "; ".join(f"{r}: {s}" if s else r for r, s in room_seats if r)
+        entries.append(current)
+        current = None
+        room_seats = []
+
+    for tr in rows:
+        cells = [
+            _norm(child.get_text(" "))
+            for child in tr.children
+            if (getattr(child, "name", None) or "").lower() in ("td", "th")
+        ]
+        if not any(cells):
+            _flush()
+            continue
+
+        # Main row: [date, 4-digit start time, "CODE TITLE", duration]
+        if len(cells) >= 3:
+            date_iso = _parse_date_iso(cells[0])
+            codes = extract_course_codes(cells[2])
+            if date_iso and codes:
+                _flush()
+                code = codes[0]
+                start_time = _parse_time_24(cells[1])
+                course_title = re.sub(
+                    rf"^{re.escape(code)}\s*[-:]?\s*", "", cells[2], flags=re.IGNORECASE
+                ).strip()
+                dur_raw = cells[3] if len(cells) >= 4 else ""
+                dur_mins = _parse_duration_minutes(dur_raw)
+                end_time = _add_minutes_to_hhmm(start_time, dur_mins) if start_time and dur_mins else ""
+                if start_time and end_time:
+                    time_raw = f"{_format_12h(start_time)} - {_format_12h(end_time)}"
+                    if dur_raw:
+                        time_raw += f" ({dur_raw})"
+                elif start_time:
+                    time_raw = _format_12h(start_time)
+                    if dur_raw:
+                        time_raw += f" ({dur_raw})"
+                else:
+                    time_raw = cells[1]
+                current = {
+                    "course_code": code,
+                    "course_title": course_title,
+                    "date_iso": date_iso,
+                    "date_raw": cells[0],
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "time_raw": time_raw,
+                    "venue": "",
+                    "seat": "",
+                }
+                room_seats = []
+                continue
+
+        # Continuation row(s): venue & candidate/seat range in the last non-empty cell
+        if current is not None:
+            non_empty = [c for c in cells if c]
+            if non_empty:
+                venue_candidate = non_empty[-1]
+                if not _norm_day(venue_candidate):
+                    room, seat_rng = _parse_tblexam_venue_cell(venue_candidate)
+                    if room:
+                        room_seats.append((room, seat_rng))
+
+    _flush()
+    return entries
+
+
 def parse_exam_timetable_html(html: str) -> list[dict[str, Any]]:
-    """Parse UTAR final/main examination timetable HTML tables (innermost-first with rowspan expansion)."""
+    """Parse UTAR final/main examination timetable HTML tables (tblexam multi-row first, then generic)."""
     if not html or not html.strip():
         return []
     soup = BeautifulSoup(html, "html.parser")
@@ -504,7 +639,40 @@ def parse_exam_timetable_html(html: str) -> list[dict[str, Any]]:
     ordered_results: list[dict[str, Any]] = []
     exact_keys: set[tuple[str, str, str]] = set()
 
-    tables = sorted(soup.find_all("table"), key=lambda t: len(t.find_all("table")))
+    def _record(candidate: dict[str, Any]) -> None:
+        code = candidate["course_code"]
+        date_iso = candidate["date_iso"]
+        start_time = candidate["start_time"]
+        pair_key = (code, date_iso)
+        exact_key = (code, date_iso, start_time)
+        if pair_key in by_key:
+            existing = by_key[pair_key]
+            if existing["start_time"] and start_time and existing["start_time"] != start_time:
+                if exact_key not in exact_keys:
+                    exact_keys.add(exact_key)
+                    ordered_results.append(candidate)
+                return
+            merged = _merge_exam_record(existing, candidate)
+            idx = ordered_results.index(existing)
+            ordered_results[idx] = merged
+            by_key[pair_key] = merged
+            exact_keys.add((code, date_iso, merged["start_time"]))
+        else:
+            by_key[pair_key] = candidate
+            exact_keys.add(exact_key)
+            ordered_results.append(candidate)
+
+    # First pass: dedicated UTAR `table.tblexam` multi-row exam layout
+    all_tables = soup.find_all("table")
+    tblexam_tables = [t for t in all_tables if "tblexam" in [c.lower() for c in (t.get("class") or [])]]
+    for table in tblexam_tables:
+        for item in _parse_utar_tblexam(table):
+            _record(item)
+    if ordered_results:
+        ordered_results.sort(key=lambda r: (r["date_iso"], r["start_time"], r["course_code"]))
+        return ordered_results
+
+    tables = sorted(all_tables, key=lambda t: len(t.find_all("table")))
     for table in tables:
         rows = _direct_table_rows(table)
         if not rows:

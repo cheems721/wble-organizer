@@ -43,7 +43,7 @@ PAST_PAPER_LEVELS: dict[str, str] = {
 }
 
 _COURSE_CODE_RE = re.compile(r"^[A-Z0-9]{4,12}$")
-_FIND_COURSE_CODES_RE = re.compile(r"\b[A-Z]{3,4}\d{4}\b")
+_FIND_COURSE_CODES_RE = re.compile(r"\b[A-Z]{3,4}\d{4,5}\b")
 _MYPOPUP_RE = re.compile(r"""mypopup\(\s*['"]([^'"]+)['"]""", re.IGNORECASE)
 _CHANGE_PAGE_RE = re.compile(r"""changePage\(\s*['"]?(\d+)['"]?\s*\)""", re.IGNORECASE)
 _SIZE_RE = re.compile(r"\(\s*(\d+(?:\.\d+)?\s*(?:KB|MB|GB|B))\s*\)\s*$", re.IGNORECASE)

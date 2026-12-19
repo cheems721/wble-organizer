@@ -759,3 +759,61 @@ def test_styles_css_uses_only_defined_study_hub_variables() -> None:
     assert ".study-tab.active" in css
     assert "var(--color-primary)" in css
     assert "var(--color-on-primary)" in css
+
+
+def test_parse_utar_tblexam_multirow_synthetic() -> None:
+    html = """
+    <html><body>
+      <table class="tblexam">
+        <tr><td colspan="2">Date</td><td colspan="4">3E</td></tr>
+        <tr><td colspan="6"></td></tr>
+        <tr><td>14/12/2026</td><td>1400</td><td colspan="2">MPU32193 ENGLISH FOR PROFESSIONAL COMMUNICATIONS</td><td>2 hours</td></tr>
+        <tr><td>Monday</td><td></td><td>B3E-1</td><td colspan="2">KA506 (1) U00382EB3EF-U00382EB3EF</td></tr>
+        <tr><td colspan="6"></td></tr>
+        <tr><td>15/12/2026</td><td>0900</td><td colspan="2">UECM1723 MATHEMATICAL TECHNIQUES FOR ENGINEERING</td><td>2 hours</td></tr>
+        <tr><td>Tuesday</td><td></td><td>B3E-95</td><td colspan="2">KA401 (1-60) U00003EB3EF-U00392EB3EF</td></tr>
+        <tr><td></td><td></td><td></td><td colspan="2">KA512 (62-96) U00393EB3EF-U00602EB3EF</td></tr>
+      </table>
+    </body></html>
+    """
+    exams = parse_exam_timetable_html(html)
+    assert len(exams) == 2
+    by_code = {e["course_code"]: e for e in exams}
+
+    mpu = by_code["MPU32193"]
+    assert mpu["date_iso"] == "2026-12-14"
+    assert mpu["start_time"] == "14:00"
+    assert mpu["end_time"] == "16:00"
+    assert "2:00 PM - 4:00 PM" in mpu["time_raw"]
+    assert "2 hours" in mpu["time_raw"]
+    assert mpu["course_title"] == "ENGLISH FOR PROFESSIONAL COMMUNICATIONS"
+    assert mpu["venue"] == "KA506"
+    assert mpu["seat"] == "1"
+
+    uecm = by_code["UECM1723"]
+    assert uecm["date_iso"] == "2026-12-15"
+    assert uecm["start_time"] == "09:00"
+    assert uecm["end_time"] == "11:00"
+    assert "9:00 AM - 11:00 AM" in uecm["time_raw"]
+    assert uecm["course_title"] == "MATHEMATICAL TECHNIQUES FOR ENGINEERING"
+    assert uecm["venue"] == "KA401, KA512"
+    assert "KA401: 1-60" in uecm["seat"]
+    assert "KA512: 62-96" in uecm["seat"]
+
+
+def test_parse_real_exam_timetable_html_fixture() -> None:
+    fixture = Path(__file__).resolve().parent.parent / "exam timetable.html"
+    if not fixture.is_file():
+        pytest.skip("Local exam timetable.html fixture not present")
+    exams = parse_exam_timetable_html(fixture.read_text(encoding="utf-8", errors="replace"))
+    assert len(exams) == 11
+    for item in exams:
+        assert item["date_iso"]
+        assert item["start_time"]
+        assert item["end_time"]
+        assert item["time_raw"]
+        assert item["course_title"]
+        assert item["venue"]
+        assert item["seat"]
+    codes = {e["course_code"] for e in exams}
+    assert {"MPU32193", "MPU32013", "UECM1723", "UEME4253"}.issubset(codes)
