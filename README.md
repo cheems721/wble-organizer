@@ -12,6 +12,13 @@ Instead of manually clicking through every course each week to download slides a
 - **Incremental bulk extraction:** Tracks every Moodle resource by its `module-id`, handling both Week-1 material dumps and weekly dripped uploads without re-downloading unchanged files or overwriting PDFs you already annotated.
 - **Automatic sorting + sticky manual overrides:** Sorts files straight into `Lecture`, `Tutorial`, `Practical`, `Assignment`, `Test`, and `Others`. Move any misclassified file in the app (or directly in File Explorer) and WBLE Organizer remembers its new home forever.
 - **UTAR Past Year Paper downloader:** Enter any course code (with quick-pick chips for your enrolled WBLE subjects) and choose a level (`All Levels`, `Foundation Studies`, `Bachelor Degree`, `Master Degree`) to search and download exam PDFs straight into `<Course>/Past Year Papers/` after signing into `portal.utar.edu.my` with 2FA inside the app. Disambiguates `FULL TIME` / `PART TIME` duplicates automatically and respects sticky deletes.
+- **Combined-course cohort filter:** On multi-code courses (e.g. `UECM1723 / UECM1733`), pin your preferred code right in **Courses & Extract** so files exclusively belonging to the other cohort are skipped automatically.
+- **Copy highlights to `Updated` slides:** Under **Files & Organize → Copy Highlights**, copy your Edge highlights and sticky notes from an older PDF onto matching pages of an updated slide deck (matched by text similarity so shifted/inserted pages still line up), with dry-run preview and automatic backups.
+- **Study Hub (`Alt+4`):**
+  - **Search PDFs & Notes:** Incremental local SQLite FTS5 index across slide text, past year papers, and Edge sticky notes—click **Open Page in Edge** to jump straight to `#page=N`.
+  - **Notices & MS Teams Codes:** Automatically extracts per-course MS Teams codes (click to copy), test dates, replacement classes, cancellations, and assignment deadlines from WBLE pages, with one-click `.ics` calendar export.
+  - **UTAR Class & Final Exam Timetable:** Reuses your `portal.utar.edu.my` WebView2 session to fetch class and main exam timetables and export recurring `.ics` events.
+  - **One-Click Revision Summary:** Compiles all Edge highlights and sticky notes in a course folder into a clean Markdown (`.md`) or printable, CSP-safe HTML (`.html`) exam revision sheet.
 - **Sticky deletions & Ignored drawer:** Delete irrelevant notices or other-cohort files once and they stay skipped on future pulls—with one-click restore anytime under **Ignored WBLE Items**.
 - **Full-folder Laptop ↔ Home PC sync:** Syncs both WBLE files and your own notes, drafts, unzipped slides, and custom subfolders through a private GitHub repo, with a 95 MB pre-commit guard and automatic `.gitignore` for Office/Windows temp files.
 - **3-way PDF annotation merging:** When both your laptop and home PC highlighted or added notes to the same PDF in Edge, non-overlapping annotations merge automatically against the common base version, while overlapping edits open in a per-page comparison view with **Preview Merged PDF in Edge** and automatic pre-merge backups.
@@ -76,8 +83,10 @@ flowchart LR
 <Your Study Library>/
 ├── .wble-organizer/
 │   ├── manifest.json          # Synced: WBLE resource tracking, moves, sticky deletes
-│   ├── courses.json           # Synced: enabled courses & custom folder names
-│   └── local/                 # Git-ignored: WebView2 profile, backups, device config
+│   ├── courses.json           # Synced: enabled courses, folder names & cohort filter
+│   ├── course_intel.json      # Synced: extracted MS Teams codes, notices & deadlines
+│   ├── timetable.json         # Synced: pulled UTAR class & final exam timetables
+│   └── local/                 # Git-ignored: WebView2 profile, backups, search index, exports
 ├── UECM1723 Mathematical Techniques/
 │   ├── Lecture/
 │   ├── Tutorial/
@@ -96,7 +105,7 @@ flowchart LR
 | Shortcut | Action |
 |---|---|
 | `Ctrl+K` | Jump to **Files & Organize** and focus file search |
-| `Alt+1` – `Alt+5` | Switch between Courses, Files, Past Year Papers, Sync & History, and Conflicts |
+| `Alt+1` – `Alt+6` | Switch between Courses, Files, Past Year Papers, Study Hub, Sync & History, and Conflicts |
 | `Esc` | Close active dialog |
 
 ---
@@ -111,7 +120,7 @@ flowchart LR
 
 ## Development & Tests
 
-Run the full automated test suite (96 tests covering WBLE parser, classifier, manifest reconciliation, extractor, UTAR past year paper downloader, 3-way PDF annotation merger, Git sync, WebView2 login, and `OrganizerApi`):
+Run the full automated test suite (108 tests covering WBLE parser, classifier, manifest reconciliation, extractor, cohort filter, UTAR past year paper downloader, Study Hub tools, 3-way PDF annotation merger, highlight migration, UTAR timetable parser, Git sync, WebView2 login, and `OrganizerApi`):
 
 ```powershell
 .venv\Scripts\pytest -v

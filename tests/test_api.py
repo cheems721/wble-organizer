@@ -878,3 +878,119 @@ def test_api_search_and_download_past_year_papers_end_to_end(tmp_path: Path) -> 
     assert PORTAL_HOST == "portal.utar.edu.my"
 
 
+def test_api_study_hub_power_tools_end_to_end(tmp_path: Path) -> None:
+    import io
+    from pypdf import PdfWriter
+    from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, StreamObject, TextStringObject
+    from wble_organizer.manifest import save_courses
+    from wble_organizer.models import Course
+    from wble_organizer.portal_timetable import CLASS_TIMETABLE_URL, EXAM_TIMETABLE_URL
+    from wble_organizer.study_tools import save_course_intel
+
+    def _pdf(text: str, note: str = "") -> bytes:
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        font_ref = writer._add_object(DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }))
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+        })
+        stream = StreamObject()
+        stream._data = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("latin-1")
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        if note:
+            annot = DictionaryObject({
+                NameObject("/Type"): NameObject("/Annot"),
+                NameObject("/Subtype"): NameObject("/Text"),
+                NameObject("/Rect"): ArrayObject([FloatObject(70), FloatObject(700), FloatObject(120), FloatObject(740)]),
+                NameObject("/Contents"): TextStringObject(note),
+                NameObject("/P"): page.indirect_reference,
+            })
+            page[NameObject("/Annots")] = ArrayObject([writer._add_object(annot)])
+        buf = io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+
+    lib = tmp_path / "Lib"
+    lec = lib / "UECM1723 Math" / "Lecture"
+    lec.mkdir(parents=True)
+    (lec / "Topic 1.pdf").write_bytes(_pdf("Fourier series orthogonal basis", note="Focus on even odd"))
+    (lec / "Topic 1 (WBLE Updated 2026-12-01).pdf").write_bytes(_pdf("Fourier series orthogonal basis"))
+
+    opened_cmds: list[list[str]] = []
+
+    def portal_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == CLASS_TIMETABLE_URL:
+            return httpx.Response(200, text="<html><body><table><tr><th>Day</th><th>Time</th><th>Course</th><th>Venue</th></tr><tr><td>Mon</td><td>08:00 AM - 10:00 AM</td><td>UECM1723</td><td>KB213</td></tr></table></body></html>")
+        if u == EXAM_TIMETABLE_URL:
+            return httpx.Response(200, text="<html><body><table><tr><th>Date</th><th>Time</th><th>Unit</th><th>Venue</th></tr><tr><td>18/01/2027</td><td>09:00 AM - 11:00 AM</td><td>UECM1723</td><td>KB HALL</td></tr></table></body></html>")
+        return httpx.Response(200, text="<html><body><span onClick=\"logout('https://portal.utar.edu.my/intranetLogout.jsp')\">Out</span></body></html>")
+
+    with httpx.Client(transport=httpx.MockTransport(portal_handler)) as portal_client:
+        api = OrganizerApi(
+            settings_path=tmp_path / "settings.json",
+            opener=opened_cmds.append,
+            portal_client=portal_client,
+        )
+        api.configure_library(str(lib), "Laptop", "")
+        save_courses(lib, [Course("16240", "UECM1723 / UECM1733 Math", "UECM1723 Math", True)])
+        save_course_intel(lib, {
+            "16240": {
+                "course_id": "16240",
+                "course_folder": "UECM1723 Math",
+                "raw_title": "UECM1723 Math",
+                "updated_at": "2026-12-01T00:00:00Z",
+                "teams_codes": ["5d50o7r"],
+                "notices": [{"kind": "test", "title": "Test 1", "date_iso": "2026-11-23", "start_time": "18:30", "end_time": "19:45", "venue": "KB206", "summary": "Test notice"}],
+            }
+        })
+
+        # Cohort filter API
+        updated_courses = api.set_course_preferred_code("16240", "uecm1723")
+        assert updated_courses[0]["preferred_code"] == "UECM1723"
+
+        # Pair detection & highlight migration
+        pairs = api.find_updated_pdf_pairs()
+        assert len(pairs) == 1
+        mig = api.migrate_highlights(pairs[0]["source_path"], pairs[0]["target_path"], dry_run=False)
+        assert mig["ok"] is True
+        assert mig["copied_count"] == 1
+
+        # Search inside PDFs & open page in Edge
+        search_res = api.search_library_content("even odd", notes_only=True)
+        assert len(search_res["results"]) >= 1
+        api.open_in_edge(search_res["results"][0]["relative_path"], page=1)
+        assert opened_cmds[-1][0] == "msedge"
+        assert "#page=1" in opened_cmds[-1][1]
+
+        # Revision summary export
+        rev = api.export_revision_summary("UECM1723 Math", "md", open_after=False)
+        assert rev["ok"] is True
+        assert rev["annotation_count"] >= 1
+
+        # Deadlines ICS export
+        dl_ics = api.export_deadlines_ics()
+        assert dl_ics["ok"] is True
+        assert Path(dl_ics["path"]).is_file()
+
+        # UTAR timetable pull & ICS export
+        tt_res = api.fetch_utar_timetable()
+        assert tt_res["ok"] is True
+        assert len(tt_res["timetable"]["classes"]) == 1
+        assert len(tt_res["timetable"]["exams"]) == 1
+        tt_ics = api.export_timetable_ics("all")
+        assert tt_ics["ok"] is True
+        assert tt_ics["event_count"] == 2
+
+        # Study hub snapshot
+        hub = api.get_study_hub()
+        assert "16240" in hub["course_intel"]
+        assert len(hub["timetable"]["classes"]) == 1
+        assert len(hub["updated_pairs"]) == 1
+
+
+

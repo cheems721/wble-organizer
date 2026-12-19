@@ -17,6 +17,7 @@ import httpx
 
 from wble_organizer.classifier import classify_resource, is_updated_sibling
 from wble_organizer.models import Course, ExtractSummary, ManifestEntry, SessionExpiredError, WbleResource
+from wble_organizer.past_paper import extract_course_codes, normalize_course_code
 from wble_organizer.paths import (
     atomic_write_bytes,
     clamp_filename_for_root,
@@ -702,12 +703,34 @@ def _allocate_sub_path(embedded_url: str, index: int, used_sub_paths: set[str]) 
         counter += 1
 
 
+def _should_skip_by_cohort(course: Course, title: str) -> tuple[bool, str | None]:
+    """Return `(True, reason)` when `title` belongs exclusively to another cohort code."""
+    pref_raw = str(getattr(course, "preferred_code", "") or "").strip()
+    if not pref_raw:
+        return False, None
+    try:
+        pref = normalize_course_code(pref_raw)
+    except ValueError:
+        return False, None
+    course_codes = set(extract_course_codes(course.raw_title))
+    other_codes = {code for code in course_codes if code != pref}
+    if not other_codes:
+        return False, None
+    title_codes = set(extract_course_codes(title))
+    foreign = title_codes & other_codes
+    if foreign and pref not in title_codes:
+        return True, f"Skipped other cohort ({', '.join(sorted(foreign))}): {title}"
+    return False, None
+
+
 def extract_course(
     client: httpx.Client,
     course: Course,
     library_root: Path,
     entries: dict[str, ManifestEntry],
     on_progress: Callable[[str], None] | None = None,
+    *,
+    out_intel: dict[str, dict] | None = None,
 ) -> ExtractSummary:
     """Incrementally extract all resources for a WBLE course into `library_root`."""
     resolved_root = Path(library_root).resolve()
@@ -723,7 +746,18 @@ def extract_course(
     if not is_logged_in_html(course_fetch.response.text):
         raise SessionExpiredError("WBLE session expired while loading course page.")
 
-    resources = parse_course_page(course_fetch.response.text, course.course_id, base_url=f"https://{WBLE_HOST}")
+    course_html = course_fetch.response.text
+    if out_intel is not None:
+        from wble_organizer.study_tools import parse_course_intel
+
+        out_intel[course.course_id] = parse_course_intel(
+            course_html,
+            course.course_id,
+            course_folder,
+            course.raw_title,
+        )
+
+    resources = parse_course_page(course_html, course.course_id, base_url=f"https://{WBLE_HOST}")
     intrinsic_cats = {res.module_id: classify_resource(res) for res in resources}
 
     existing_titles: list[str] = [
@@ -740,6 +774,13 @@ def extract_course(
         direct_entry = entries.get(direct_key)
         if direct_entry is not None and direct_entry.deleted:
             summary.skipped += 1
+            continue
+
+        skip_cohort, skip_reason = _should_skip_by_cohort(course, res.title)
+        if skip_cohort:
+            summary.skipped += 1
+            if skip_reason:
+                _emit_progress(on_progress, skip_reason)
             continue
 
         _emit_progress(on_progress, f"Processing {res.title or res.module_id}...")
