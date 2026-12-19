@@ -1004,4 +1004,75 @@ def test_api_study_hub_power_tools_end_to_end(tmp_path: Path) -> None:
         assert len(hub["updated_pairs"]) == 1
 
 
+def test_api_connect_utar_accounts_and_dpapi_session_reuse(tmp_path: Path) -> None:
+    settings = tmp_path / "app" / "settings.json"
+    lib = tmp_path / "Lib"
+    wble_alive = True
+    portal_alive = True
+
+    def make_wble(cookies: dict[str, str], _ua: str) -> httpx.Client:
+        def h(_req: httpx.Request) -> httpx.Response:
+            if wble_alive and cookies.get("MoodleSession") == "live-wble":
+                return httpx.Response(200, text='<a href="https://ewble-sl.utar.edu.my/login/logout.php">Out</a>')
+            return httpx.Response(200, text='<form id="login"></form>')
+        return httpx.Client(transport=httpx.MockTransport(h))
+
+    def make_portal(cookies: dict[str, str], _ua: str) -> httpx.Client:
+        def h(_req: httpx.Request) -> httpx.Response:
+            if portal_alive and cookies.get("JSESSIONID") == "live-portal":
+                return httpx.Response(200, text='<span onClick="logout(\'https://portal.utar.edu.my/intranetLogout.jsp\')">Out</span>')
+            return httpx.Response(200, text='<input type="password">')
+        return httpx.Client(transport=httpx.MockTransport(h))
+
+    calls: list[tuple[bool, bool]] = []
+
+    def fake_combined(need_wble: bool, need_portal: bool, on_w, on_p) -> dict[str, bool]:
+        calls.append((need_wble, need_portal))
+        if need_wble:
+            on_w({"MoodleSession": "live-wble"}, "UA/1")
+        if need_portal:
+            on_p({"JSESSIONID": "live-portal"}, "UA/1")
+        return {"wble": True, "portal": True}
+
+    api1 = OrganizerApi(
+        settings_path=settings,
+        client_factory=make_wble,
+        portal_client_factory=make_portal,
+        combined_login_provider=fake_combined,
+    )
+    api1.configure_library(str(lib), "Laptop", "")
+    r1 = api1.connect_utar_accounts()
+    assert r1["ok"] is True
+    assert r1["wble_connected"] is True
+    assert r1["portal_connected"] is True
+    assert calls == [(True, True)]
+
+    # Simulate app relaunch with a brand new OrganizerApi pointing at the same settings/cache
+    api2 = OrganizerApi(
+        settings_path=settings,
+        client_factory=make_wble,
+        portal_client_factory=make_portal,
+        combined_login_provider=lambda *_a: (_ for _ in ()).throw(AssertionError("Should not prompt when cache is alive")),
+    )
+    restored = api2.restore_cached_sessions()
+    assert restored == {"wble_connected": True, "portal_connected": True}
+    already = api2.connect_utar_accounts()
+    assert already["already_connected"] is True
+
+    # Expire only Portal session -> restore keeps WBLE alive and clears expired Portal cache
+    portal_alive = False
+    api3 = OrganizerApi(
+        settings_path=settings,
+        client_factory=make_wble,
+        portal_client_factory=make_portal,
+        combined_login_provider=fake_combined,
+    )
+    restored3 = api3.restore_cached_sessions()
+    assert restored3 == {"wble_connected": True, "portal_connected": False}
+    portal_alive = True
+    r3 = api3.connect_utar_accounts()
+    assert r3["ok"] is True
+    assert calls[-1] == (False, True)
+
+
 

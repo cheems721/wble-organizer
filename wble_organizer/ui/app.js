@@ -459,6 +459,20 @@
       portalPill.className = "pill " + (sync.portal_session_active ? "pill-info" : "pill-muted");
     }
 
+    const connectBtn = byId("btn-connect-utar");
+    if (connectBtn && !state.syncBusy) {
+      if (sync.session_active && sync.portal_session_active) {
+        connectBtn.textContent = "UTAR Connected";
+        connectBtn.disabled = true;
+      } else if (sync.session_active || sync.portal_session_active) {
+        connectBtn.textContent = "Connect Remaining";
+        connectBtn.disabled = false;
+      } else {
+        connectBtn.textContent = "Connect UTAR";
+        connectBtn.disabled = false;
+      }
+    }
+
     const aheadPill = byId("pill-sync-ahead");
     if (!configured) {
       aheadPill.textContent = "Setup needed";
@@ -1424,6 +1438,33 @@
       state.syncBusy = false;
       setButtonLoading(btn, false, "Pulling from WBLE...", "Sync from WBLE");
       await refreshState();
+    }
+  }
+
+  async function handleConnectUtarAccounts() {
+    const btn = byId("btn-connect-utar");
+    if (!btn) {
+      return;
+    }
+    const prevLabel = btn.textContent || "Connect UTAR";
+    setButtonLoading(btn, true, "Connecting...", prevLabel);
+    try {
+      const res = await api().connect_utar_accounts();
+      if (res.already_connected) {
+        showToast(res.message || "Both accounts are already connected.", "success");
+      } else if (res.cancelled) {
+        showToast(res.message || "UTAR sign-in cancelled.", "warning");
+      } else if (res.wble_connected && res.portal_connected) {
+        showToast(res.message || "Both WBLE and UTAR Portal connected.", "success");
+      } else {
+        showToast(res.message || "Connected one UTAR account.", "info");
+      }
+      await refreshState();
+    } catch (err) {
+      showToast("Couldn't connect UTAR accounts: " + formatError(err), "danger");
+    } finally {
+      setButtonLoading(btn, false, "Connecting...", prevLabel);
+      renderSidebarAndHeader();
     }
   }
 
@@ -2461,6 +2502,11 @@
       byId("btn-toggle-settings").focus();
     });
 
+    const connectBtn = byId("btn-connect-utar");
+    if (connectBtn) {
+      connectBtn.addEventListener("click", handleConnectUtarAccounts);
+    }
+
     byId("btn-browse-folder").addEventListener("click", handleBrowseFolder);
     byId("btn-save-config").addEventListener("click", handleSaveConfig);
     byId("btn-sync-wble").addEventListener("click", handleSyncWble);
@@ -2715,6 +2761,15 @@
       await refreshState();
       if (state.appState && state.appState.active_conflicts_count > 0) {
         switchView("conflicts", false);
+      }
+      // Silently check DPAPI-cached WBLE & Portal cookies on relaunch (no popup)
+      try {
+        const restored = await api().restore_cached_sessions();
+        if (restored && (restored.wble_connected || restored.portal_connected)) {
+          await refreshState();
+        }
+      } catch (_ignored) {
+        // Offline or expired sessions simply fall back to sign-in on demand
       }
     } catch (err) {
       showToast("Couldn't initialize dashboard: " + formatError(err), "danger");

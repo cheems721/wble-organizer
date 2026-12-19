@@ -15,10 +15,14 @@ from wble_organizer.wble_login import (
     WBLE_LOGIN_URL,
     build_authenticated_client,
     check_session_alive,
+    clear_cached_session,
     cookies_from_webview,
     js_fetch_resource_bytes,
-    open_wble_login_window,
+    load_cached_session,
+    open_child_combined_login_window,
     open_child_wble_login_window,
+    open_wble_login_window,
+    save_cached_session,
 )
 
 
@@ -611,4 +615,138 @@ def test_portal_client_session_check_and_child_login_window(monkeypatch: pytest.
     assert ok is True
     assert created_urls == [PORTAL_HOME_URL]
     assert auth == [({"JSESSIONID": "portal-cookie"}, "EdgePortal/1")]
+
+
+def test_dpapi_session_cache_roundtrip_and_host_scoping(tmp_path: Path) -> None:
+    from wble_organizer.past_paper import PORTAL_HOST
+    from wble_organizer.wble_extractor import WBLE_HOST
+
+    raw = [
+        _make_cookie("MoodleSession", "wble-only", domain=WBLE_HOST),
+        _make_cookie("JSESSIONID", "portal-only", domain=PORTAL_HOST),
+        _make_cookie("SharedUtar", "shared-val", domain=".utar.edu.my"),
+        _make_cookie("BadHost", "evil", domain="evil.example"),
+    ]
+    wble_scoped = cookies_from_webview(raw, target_host=WBLE_HOST)
+    assert wble_scoped == {"MoodleSession": "wble-only", "SharedUtar": "shared-val"}
+    portal_scoped = cookies_from_webview(raw, target_host=PORTAL_HOST)
+    assert portal_scoped == {"JSESSIONID": "portal-only", "SharedUtar": "shared-val"}
+
+    cache_path = tmp_path / "session_cache.bin"
+    save_cached_session(cache_path, "wble", {"MoodleSession": "super-secret-wble"}, "UA/1")
+    save_cached_session(cache_path, "portal", {"JSESSIONID": "super-secret-portal"}, "UA/2")
+
+    raw_bytes = cache_path.read_bytes()
+    assert b"super-secret-wble" not in raw_bytes
+    assert b"super-secret-portal" not in raw_bytes
+
+    assert load_cached_session(cache_path, "wble") == ({"MoodleSession": "super-secret-wble"}, "UA/1")
+    assert load_cached_session(cache_path, "portal") == ({"JSESSIONID": "super-secret-portal"}, "UA/2")
+
+    clear_cached_session(cache_path, "wble")
+    assert load_cached_session(cache_path, "wble") is None
+    assert load_cached_session(cache_path, "portal") == ({"JSESSIONID": "super-secret-portal"}, "UA/2")
+
+    cache_path.write_bytes(b"corrupted-not-dpapi")
+    assert load_cached_session(cache_path, "portal") is None
+
+
+def test_open_child_combined_login_window_flow_and_partial_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wble_organizer.past_paper import PORTAL_HOME_URL, PORTAL_HOST
+    from wble_organizer.wble_extractor import WBLE_HOST
+
+    class FakeEvent:
+        def __init__(self, initially_set: bool = False) -> None:
+            self._ev = threading.Event()
+            if initially_set:
+                self._ev.set()
+            self._handlers: list = []
+
+        def set(self) -> None:
+            self._ev.set()
+            for h in list(self._handlers):
+                h()
+
+        def clear(self) -> None:
+            self._ev.clear()
+
+        def is_set(self) -> bool:
+            return self._ev.is_set()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            return self._ev.wait(timeout)
+
+        def __iadd__(self, h):
+            self._handlers.append(h)
+            return self
+
+    class FakeCombinedWindow:
+        def __init__(self, close_on_portal: bool = False) -> None:
+            self.events = SimpleNamespace(loaded=FakeEvent(True), closed=FakeEvent(False))
+            self.url = WBLE_HOME_URL
+            self.titles: list[str] = []
+            self.loaded_urls: list[str] = []
+            self.close_on_portal = close_on_portal
+            self.destroyed = False
+
+        def set_title(self, t: str) -> None:
+            self.titles.append(t)
+
+        def load_url(self, u: str) -> None:
+            self.loaded_urls.append(u)
+            self.url = u
+            if self.close_on_portal:
+                self.events.closed.set()
+            else:
+                self.events.loaded.set()
+
+        def get_current_url(self) -> str:
+            return self.url
+
+        def evaluate_js(self, script: str, callback=None):
+            return "EdgeCombined/1" if "navigator.userAgent" in script else True
+
+        def get_cookies(self) -> list[SimpleCookie]:
+            return [
+                _make_cookie("MoodleSession", "wble-tok", domain=WBLE_HOST),
+                _make_cookie("JSESSIONID", "portal-tok", domain=PORTAL_HOST),
+            ]
+
+        def destroy(self) -> None:
+            self.destroyed = True
+            self.events.closed.set()
+
+    win_full = FakeCombinedWindow(close_on_portal=False)
+    monkeypatch.setattr("wble_organizer.wble_login.webview", SimpleNamespace(create_window=lambda *_a, **_kw: win_full))
+    w_auth: list = []
+    p_auth: list = []
+    res = open_child_combined_login_window(
+        need_wble=True,
+        need_portal=True,
+        on_wble_authenticated=lambda c, ua: w_auth.append((c, ua)),
+        on_portal_authenticated=lambda c, ua: p_auth.append((c, ua)),
+        poll_interval_seconds=0.01,
+    )
+    assert res == {"wble": True, "portal": True}
+    assert win_full.loaded_urls == [PORTAL_HOME_URL]
+    assert w_auth == [({"MoodleSession": "wble-tok"}, "EdgeCombined/1")]
+    assert p_auth == [({"JSESSIONID": "portal-tok"}, "EdgeCombined/1")]
+
+    # Early close on Step 2 still preserves WBLE success
+    win_partial = FakeCombinedWindow(close_on_portal=True)
+    monkeypatch.setattr("wble_organizer.wble_login.webview", SimpleNamespace(create_window=lambda *_a, **_kw: win_partial))
+    w_auth2: list = []
+    p_auth2: list = []
+    res_partial = open_child_combined_login_window(
+        need_wble=True,
+        need_portal=True,
+        on_wble_authenticated=lambda c, ua: w_auth2.append((c, ua)),
+        on_portal_authenticated=lambda c, ua: p_auth2.append((c, ua)),
+        poll_interval_seconds=0.01,
+    )
+    assert res_partial == {"wble": True, "portal": False}
+    assert len(w_auth2) == 1
+    assert p_auth2 == []
 

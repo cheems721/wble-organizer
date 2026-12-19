@@ -90,9 +90,13 @@ from wble_organizer.wble_login import (
     build_portal_client,
     check_portal_session_alive,
     check_session_alive,
+    clear_cached_session,
+    load_cached_session,
+    open_child_combined_login_window,
     open_child_portal_login_window,
     open_child_wble_login_window,
     open_wble_login_window,
+    save_cached_session,
 )
 from wble_organizer.wble_parser import is_logged_in_html, parse_enrolled_courses
 
@@ -232,8 +236,19 @@ class OrganizerApi:
         portal_client_factory: Callable[[dict[str, str], str], httpx.Client] | None = None,
         portal_login_provider: Callable[[Callable[[dict[str, str], str], None]], bool] | None = None,
         portal_client: httpx.Client | None = None,
+        session_cache_path: Path | None = None,
+        combined_login_provider: Callable[
+            [bool, bool, Callable[[dict[str, str], str], None], Callable[[dict[str, str], str], None]],
+            dict[str, bool],
+        ]
+        | None = None,
     ) -> None:
         self._settings_path = Path(settings_path) if settings_path is not None else default_settings_path()
+        self._session_cache_path = (
+            Path(session_cache_path)
+            if session_cache_path is not None
+            else (self._settings_path.parent / "session_cache.bin")
+        )
         self._webview_profile_dir = (
             Path(webview_profile_dir)
             if webview_profile_dir is not None
@@ -243,6 +258,7 @@ class OrganizerApi:
         self._login_provider = login_provider
         self._portal_client_factory = portal_client_factory or build_portal_client
         self._portal_login_provider = portal_login_provider
+        self._combined_login_provider = combined_login_provider
         self._opener = opener or _default_subprocess_opener
         self._client: httpx.Client | None = wble_client
         self._owns_client = False
@@ -477,14 +493,36 @@ class OrganizerApi:
             return None
         return dict(auth_holder["cookies"]), str(auth_holder.get("user_agent") or "")
 
-    def _ensure_wble_client(self) -> httpx.Client | None:
+    def _reset_wble_client(self, *, clear_cache: bool = True) -> None:
+        if self._owns_client and self._client is not None:
+            self._client.close()
+        self._client = None
+        self._owns_client = False
+        if clear_cache:
+            clear_cached_session(self._session_cache_path, "wble")
+
+    def _try_restore_wble_client(self) -> bool:
         if self._client is not None:
             if check_session_alive(self._client):
-                return self._client
-            if self._owns_client:
-                self._client.close()
-            self._client = None
-            self._owns_client = False
+                return True
+            self._reset_wble_client(clear_cache=True)
+
+        cached = load_cached_session(self._session_cache_path, "wble")
+        if cached is None:
+            return False
+        cookies, user_agent = cached
+        candidate = self._client_factory(cookies, user_agent)
+        if check_session_alive(candidate):
+            self._client = candidate
+            self._owns_client = True
+            return True
+        candidate.close()
+        clear_cached_session(self._session_cache_path, "wble")
+        return False
+
+    def _ensure_wble_client(self) -> httpx.Client | None:
+        if self._try_restore_wble_client():
+            return self._client
 
         auth = self._run_interactive_login()
         if auth is None:
@@ -492,6 +530,7 @@ class OrganizerApi:
         cookies, user_agent = auth
         self._client = self._client_factory(cookies, user_agent)
         self._owns_client = True
+        save_cached_session(self._session_cache_path, "wble", cookies, user_agent)
         return self._client
 
     def _run_portal_interactive_login(self) -> tuple[dict[str, str], str] | None:
@@ -515,14 +554,28 @@ class OrganizerApi:
             return None
         return dict(auth_holder["cookies"]), str(auth_holder.get("user_agent") or "")
 
-    def _ensure_portal_client(self) -> httpx.Client | None:
+    def _try_restore_portal_client(self) -> bool:
         if self._portal_client is not None:
             if check_portal_session_alive(self._portal_client):
-                return self._portal_client
-            if self._owns_portal_client:
-                self._portal_client.close()
-            self._portal_client = None
-            self._owns_portal_client = False
+                return True
+            self._reset_portal_client(clear_cache=True)
+
+        cached = load_cached_session(self._session_cache_path, "portal")
+        if cached is None:
+            return False
+        cookies, user_agent = cached
+        candidate = self._portal_client_factory(cookies, user_agent)
+        if check_portal_session_alive(candidate):
+            self._portal_client = candidate
+            self._owns_portal_client = True
+            return True
+        candidate.close()
+        clear_cached_session(self._session_cache_path, "portal")
+        return False
+
+    def _ensure_portal_client(self) -> httpx.Client | None:
+        if self._try_restore_portal_client():
+            return self._portal_client
 
         auth = self._run_portal_interactive_login()
         if auth is None:
@@ -530,13 +583,115 @@ class OrganizerApi:
         cookies, user_agent = auth
         self._portal_client = self._portal_client_factory(cookies, user_agent)
         self._owns_portal_client = True
+        save_cached_session(self._session_cache_path, "portal", cookies, user_agent)
         return self._portal_client
 
-    def _reset_portal_client(self) -> None:
+    def _reset_portal_client(self, *, clear_cache: bool = True) -> None:
         if self._owns_portal_client and self._portal_client is not None:
             self._portal_client.close()
         self._portal_client = None
         self._owns_portal_client = False
+        if clear_cache:
+            clear_cached_session(self._session_cache_path, "portal")
+
+    def restore_cached_sessions(self) -> dict[str, Any]:
+        """Silently verify and restore any still-live DPAPI-cached WBLE and Portal sessions on relaunch."""
+        try:
+            wble_ok = self._try_restore_wble_client()
+        except Exception:
+            wble_ok = False
+        try:
+            portal_ok = self._try_restore_portal_client()
+        except Exception:
+            portal_ok = False
+        return {"wble_connected": bool(wble_ok), "portal_connected": bool(portal_ok)}
+
+    def connect_utar_accounts(self) -> dict[str, Any]:
+        """Sign into WBLE and UTAR Portal sequentially in ONE WebView2 window (skipping live sessions)."""
+        with self._exclusive_operation():
+            need_wble = not self._try_restore_wble_client()
+            need_portal = not self._try_restore_portal_client()
+            if not need_wble and not need_portal:
+                return {
+                    "ok": True,
+                    "already_connected": True,
+                    "cancelled": False,
+                    "wble_connected": True,
+                    "portal_connected": True,
+                    "message": "Both WBLE and UTAR Portal are already connected.",
+                }
+
+            wble_holder: dict[str, Any] = {}
+            portal_holder: dict[str, Any] = {}
+
+            def _on_wble(cookies: dict[str, str], ua: str) -> None:
+                wble_holder["cookies"] = dict(cookies)
+                wble_holder["user_agent"] = str(ua or "")
+
+            def _on_portal(cookies: dict[str, str], ua: str) -> None:
+                portal_holder["cookies"] = dict(cookies)
+                portal_holder["user_agent"] = str(ua or "")
+
+            if self._combined_login_provider is not None:
+                login_res = self._combined_login_provider(need_wble, need_portal, _on_wble, _on_portal)
+                wble_done = bool(login_res.get("wble")) or not need_wble
+                portal_done = bool(login_res.get("portal")) or not need_portal
+            elif self._window is not None:
+                login_res = open_child_combined_login_window(
+                    need_wble=need_wble,
+                    need_portal=need_portal,
+                    on_wble_authenticated=_on_wble,
+                    on_portal_authenticated=_on_portal,
+                    profile_dir=self._webview_profile_dir,
+                )
+                wble_done = bool(login_res.get("wble"))
+                portal_done = bool(login_res.get("portal"))
+            else:
+                wble_done = not need_wble
+                portal_done = not need_portal
+                if need_wble:
+                    auth_w = self._run_interactive_login()
+                    if auth_w is not None:
+                        _on_wble(*auth_w)
+                        wble_done = True
+                if need_portal:
+                    auth_p = self._run_portal_interactive_login()
+                    if auth_p is not None:
+                        _on_portal(*auth_p)
+                        portal_done = True
+
+            if need_wble and "cookies" in wble_holder:
+                c_w, ua_w = wble_holder["cookies"], wble_holder["user_agent"]
+                self._client = self._client_factory(c_w, ua_w)
+                self._owns_client = True
+                save_cached_session(self._session_cache_path, "wble", c_w, ua_w)
+                wble_done = True
+            if need_portal and "cookies" in portal_holder:
+                c_p, ua_p = portal_holder["cookies"], portal_holder["user_agent"]
+                self._portal_client = self._portal_client_factory(c_p, ua_p)
+                self._owns_portal_client = True
+                save_cached_session(self._session_cache_path, "portal", c_p, ua_p)
+                portal_done = True
+
+            wble_connected = bool(self._client is not None and wble_done)
+            portal_connected = bool(self._portal_client is not None and portal_done)
+            if wble_connected and portal_connected:
+                msg = "Both WBLE and UTAR Portal are connected."
+            elif wble_connected:
+                msg = "WBLE connected (UTAR Portal sign-in was skipped)."
+            elif portal_connected:
+                msg = "UTAR Portal connected (WBLE sign-in was skipped)."
+            else:
+                msg = "UTAR sign-in was cancelled."
+
+            return {
+                "ok": wble_connected or portal_connected,
+                "already_connected": False,
+                "cancelled": not (wble_connected or portal_connected),
+                "wble_connected": wble_connected,
+                "portal_connected": portal_connected,
+                "message": msg,
+            }
 
     def _allocate_course_folder(self, raw_title: str, course_id: str, used_lower: set[str]) -> str:
         base = clean_course_folder_name(raw_title) or f"Course {course_id}"
@@ -809,23 +964,14 @@ class OrganizerApi:
             try:
                 home_fetch = _fetch_with_redirect_guard(client, WBLE_HOME_URL)
             except SessionExpiredError:
-                if self._owns_client:
-                    client.close()
-                self._client = None
-                self._owns_client = False
+                self._reset_wble_client(clear_cache=True)
                 raise
             if home_fetch.external_url is not None or home_fetch.response is None:
-                if self._owns_client:
-                    client.close()
-                self._client = None
-                self._owns_client = False
+                self._reset_wble_client(clear_cache=True)
                 raise SessionExpiredError("WBLE session expired before loading course list.")
             home_resp = home_fetch.response
             if not is_logged_in_html(home_resp.text):
-                if self._owns_client:
-                    client.close()
-                self._client = None
-                self._owns_client = False
+                self._reset_wble_client(clear_cache=True)
                 raise SessionExpiredError("WBLE session expired before loading course list.")
 
             discovered = parse_enrolled_courses(home_resp.text, base_url=f"https://{WBLE_HOST}")
@@ -888,10 +1034,7 @@ class OrganizerApi:
                     save_manifest(root, entries)
                     summaries.append(summary)
             except SessionExpiredError:
-                if self._owns_client and self._client is not None:
-                    self._client.close()
-                self._client = None
-                self._owns_client = False
+                self._reset_wble_client(clear_cache=True)
                 raise
             finally:
                 save_manifest(root, entries)

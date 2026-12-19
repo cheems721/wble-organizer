@@ -8,7 +8,7 @@ Instead of manually clicking through every course each week to download slides a
 
 ## Features
 
-- **In-app WBLE login (no passwords stored):** Uses Windows' built-in Edge WebView2 so you sign in and complete UTAR's reCAPTCHA normally—no stored credentials, no browser extension to maintain.
+- **In-app UTAR login (no passwords stored):** Uses Windows' built-in Edge WebView2 so you sign in and complete UTAR's reCAPTCHA/2FA normally—no stored credentials, no browser extension to maintain. Click **Connect UTAR** in the top bar to sign into WBLE and Student Intranet sequentially in **one window**, and still-live session cookies are cached encrypted per Windows user via **DPAPI** (`%LOCALAPPDATA%\WBLE Organizer\session_cache.bin`, never inside your Git repo) so relaunching the app reuses active sessions automatically.
 - **Incremental bulk extraction:** Tracks every Moodle resource by its `module-id`, handling both Week-1 material dumps and weekly dripped uploads without re-downloading unchanged files or overwriting PDFs you already annotated.
 - **Automatic sorting + sticky manual overrides:** Sorts files straight into `Lecture`, `Tutorial`, `Practical`, `Assignment`, `Test`, and `Others`. Move any misclassified file in the app (or directly in File Explorer) and WBLE Organizer remembers its new home forever.
 - **UTAR Past Year Paper downloader:** Enter any course code (with quick-pick chips for your enrolled WBLE subjects) and choose a level (`All Levels`, `Foundation Studies`, `Bachelor Degree`, `Master Degree`) to search and download exam PDFs straight into `<Course>/Past Year Papers/` after signing into `portal.utar.edu.my` with 2FA inside the app. Disambiguates `FULL TIME` / `PART TIME` duplicates automatically and respects sticky deletes.
@@ -120,7 +120,7 @@ flowchart LR
 
 ## Development & Tests
 
-Run the full automated test suite (108 tests covering WBLE parser, classifier, manifest reconciliation, extractor, cohort filter, UTAR past year paper downloader, Study Hub tools, 3-way PDF annotation merger, highlight migration, UTAR timetable parser, Git sync, WebView2 login, and `OrganizerApi`):
+Run the full automated test suite (117 tests covering WBLE parser, classifier, manifest reconciliation, extractor, cohort filter, UTAR past year paper downloader, Study Hub tools, 3-way PDF annotation merger, highlight migration, UTAR timetable parser, Git sync, WebView2 login/DPAPI session cache, and `OrganizerApi`):
 
 ```powershell
 .venv\Scripts\pytest -v
