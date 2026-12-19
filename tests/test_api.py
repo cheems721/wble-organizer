@@ -884,7 +884,7 @@ def test_api_study_hub_power_tools_end_to_end(tmp_path: Path) -> None:
     from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, StreamObject, TextStringObject
     from wble_organizer.manifest import save_courses
     from wble_organizer.models import Course
-    from wble_organizer.portal_timetable import CLASS_TIMETABLE_URL, EXAM_TIMETABLE_URL
+    from wble_organizer.portal_timetable import AUTH_SLIP_URL, CLASS_TIMETABLE_URL, EXAM_TIMETABLE_URL
     from wble_organizer.study_tools import save_course_intel
 
     def _pdf(text: str, note: str = "") -> bytes:
@@ -928,6 +928,10 @@ def test_api_study_hub_power_tools_end_to_end(tmp_path: Path) -> None:
             return httpx.Response(200, text="<html><body><table><tr><th>Day</th><th>Time</th><th>Course</th><th>Venue</th></tr><tr><td>Mon</td><td>08:00 AM - 10:00 AM</td><td>UECM1723</td><td>KB213</td></tr></table></body></html>")
         if u == EXAM_TIMETABLE_URL:
             return httpx.Response(200, text="<html><body><table><tr><th>Date</th><th>Time</th><th>Unit</th><th>Venue</th></tr><tr><td>18/01/2027</td><td>09:00 AM - 11:00 AM</td><td>UECM1723</td><td>KB HALL</td></tr></table></body></html>")
+        if u == AUTH_SLIP_URL:
+            return httpx.Response(200, text='<a href="getStatement.jsp?fkey=AAA&amp;fkey2=BBB&amp;fkey3=CCC">Slip</a>')
+        if "getStatement.jsp" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 auth slip", headers={"content-type": "application/pdf"})
         return httpx.Response(200, text="<html><body><span onClick=\"logout('https://portal.utar.edu.my/intranetLogout.jsp')\">Out</span></body></html>")
 
     with httpx.Client(transport=httpx.MockTransport(portal_handler)) as portal_client:
@@ -985,6 +989,13 @@ def test_api_study_hub_power_tools_end_to_end(tmp_path: Path) -> None:
         tt_ics = api.export_timetable_ics("all")
         assert tt_ics["ok"] is True
         assert tt_ics["event_count"] == 2
+
+        # Exam Authorization Slip download & open in Edge
+        slip_res = api.download_exam_auth_slip(open_after=True)
+        assert slip_res["ok"] is True
+        assert slip_res["relative_path"] == "UTAR Exams/Exam Authorization Slip.pdf"
+        assert (lib / slip_res["relative_path"]).read_bytes() == b"%PDF-1.4 auth slip"
+        assert opened_cmds[-1][0] == "msedge"
 
         # Study hub snapshot
         hub = api.get_study_hub()

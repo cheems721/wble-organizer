@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from html import unescape
 import json
 from pathlib import Path
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin
 
 from bs4 import BeautifulSoup
 import httpx
@@ -16,14 +17,35 @@ from wble_organizer.models import SessionExpiredError
 from wble_organizer.past_paper import (
     _decode_portal_html,
     _portal_fetch_guard,
+    _validate_portal_url,
     extract_course_codes,
     is_portal_login_page_html,
 )
-from wble_organizer.paths import atomic_write_bytes
+from wble_organizer.paths import atomic_write_bytes, ensure_study_path_within_root
 
 TIMETABLE_REL_PATH = ".wble-organizer/timetable.json"
 CLASS_TIMETABLE_URL = "https://portal.utar.edu.my/stuIntranet/timetable/index.jsp"
-EXAM_TIMETABLE_URL = "https://portal.utar.edu.my/stuIntranet/examination/examTimetable/index.jsp?status=M"
+EXAM_TIMETABLE_URL = "https://portal.utar.edu.my/stuIntranet/examination/examTimetable/examTimetableView.jsp?status=M"
+EXAM_TIMETABLE_INDEX_URL = "https://portal.utar.edu.my/stuIntranet/examination/examTimetable/index.jsp?status=M"
+AUTH_SLIP_URL = "https://portal.utar.edu.my/stuIntranet/examination/authorizationSlip/authSlip.jsp"
+AUTH_SLIP_FOLDER = "UTAR Exams"
+
+_LOCKED_MARKERS: tuple[str, ...] = (
+    "not available",
+    "locked",
+    "not open",
+    "not been released",
+    "not released",
+    "closed",
+    "no record",
+    "no timetable",
+)
+_STATEMENT_URL_RE = re.compile(r"getStatement\.jsp\?[^\s'\"<>)]+", re.IGNORECASE)
+_ACTIVE_TAGS = ("script", "noscript", "iframe", "frame", "object", "embed")
+_STATEMENT_CSP_META = (
+    '<meta http-equiv="Content-Security-Policy" '
+    "content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';\">"
+)
 
 _MAX_FRAME_HOPS = 2
 _DAY_MAP: dict[str, tuple[str, str, int]] = {
@@ -402,6 +424,136 @@ def parse_exam_timetable_html(html: str) -> list[dict[str, Any]]:
     return results
 
 
+def _detect_locked_message(html: str) -> str | None:
+    """Detect common UTAR Portal locked/unreleased notices in HTML page text."""
+    if not html or not html.strip():
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+    text = _norm(soup.get_text(" ")).lower()
+    if not text:
+        return None
+    for marker in _LOCKED_MARKERS:
+        if marker in text:
+            return f"Currently locked or not yet released ({marker})."
+    return None
+
+
+def extract_auth_slip_statement_url(html: str, base_url: str = AUTH_SLIP_URL) -> str | None:
+    """Extract and validate the dynamic `getStatement.jsp?...` URL from `authSlip.jsp` HTML."""
+    if not html or not html.strip():
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+    candidates: list[str] = []
+
+    for tag in soup.select("a[href], iframe[src], frame[src]"):
+        raw_attr = str(tag.get("href") or tag.get("src") or "").strip()
+        if "getstatement.jsp" in raw_attr.lower():
+            candidates.append(unescape(raw_attr))
+
+    for form in soup.find_all("form"):
+        action = str(form.get("action") or "").strip()
+        if "getstatement.jsp" not in action.lower():
+            continue
+        if "?" in action:
+            candidates.append(unescape(action))
+        else:
+            params: dict[str, str] = {}
+            for inp in form.find_all("input"):
+                name = str(inp.get("name") or "").strip()
+                if not name:
+                    continue
+                params[name] = str(inp.get("value") or "")
+            candidates.append(f"{action}?{urlencode(params)}" if params else action)
+
+    for tag in soup.find_all(attrs={"onclick": True}):
+        onclick = str(tag.get("onclick") or "")
+        for m in _STATEMENT_URL_RE.finditer(onclick):
+            candidates.append(unescape(m.group(0)))
+
+    for script in soup.find_all("script"):
+        script_txt = script.string or script.get_text() or ""
+        for m in _STATEMENT_URL_RE.finditer(script_txt):
+            candidates.append(unescape(m.group(0)))
+
+    for raw in candidates:
+        resolved = urljoin(base_url, raw)
+        try:
+            return _validate_portal_url(resolved)
+        except ValueError:
+            continue
+    return None
+
+
+def _sanitize_statement_html(raw_html: str) -> bytes:
+    """Strip active elements and event handlers, inject restrictive CSP, return UTF-8 bytes."""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for tag_name in _ACTIVE_TAGS:
+        for tag in soup.find_all(tag_name):
+            tag.decompose()
+    for tag in soup.find_all(True):
+        for attr in list(tag.attrs.keys()):
+            if attr.lower().startswith("on"):
+                del tag.attrs[attr]
+    csp_tag = BeautifulSoup(_STATEMENT_CSP_META, "html.parser").meta
+    head = soup.head
+    if head is not None and csp_tag is not None:
+        head.insert(0, csp_tag)
+    elif csp_tag is not None:
+        html_root = soup.html
+        new_head = soup.new_tag("head")
+        new_head.append(csp_tag)
+        if html_root is not None:
+            html_root.insert(0, new_head)
+        else:
+            return (f"<!DOCTYPE html><html><head>{_STATEMENT_CSP_META}</head><body>{soup}</body></html>\n").encode("utf-8")
+    return str(soup).encode("utf-8")
+
+
+def download_exam_auth_slip(client: httpx.Client, library_root: Path) -> dict[str, Any]:
+    """Fetch `authSlip.jsp`, follow its dynamic `getStatement.jsp` URL, and save PDF or sanitized HTML."""
+    root = Path(library_root).resolve()
+    resp = _portal_fetch_guard(client, "GET", AUTH_SLIP_URL)
+    resp.raise_for_status()
+    page_html = _decode_portal_html(resp)
+    if is_portal_login_page_html(page_html):
+        raise SessionExpiredError("UTAR Student Intranet session expired while loading exam authorization slip.")
+
+    stmt_url = extract_auth_slip_statement_url(page_html, str(resp.url))
+    if not stmt_url:
+        _detect_locked_message(page_html)
+        return {
+            "ok": False,
+            "message": "Exam Authorization Slip is not available yet on UTAR Portal.",
+        }
+
+    # Never log or return stmt_url because it carries per-user fkey query parameters
+    stmt_resp = _portal_fetch_guard(client, "GET", stmt_url)
+    stmt_resp.raise_for_status()
+    content_type = str(stmt_resp.headers.get("content-type") or "").lower()
+    raw_bytes = stmt_resp.content
+
+    if raw_bytes[:4] == b"%PDF" or "application/pdf" in content_type:
+        rel_posix = f"{AUTH_SLIP_FOLDER}/Exam Authorization Slip.pdf"
+        out_bytes = raw_bytes
+        fmt = "pdf"
+    else:
+        stmt_html = _decode_portal_html(stmt_resp)
+        if is_portal_login_page_html(stmt_html):
+            raise SessionExpiredError("UTAR Student Intranet session expired while downloading exam authorization slip.")
+        rel_posix = f"{AUTH_SLIP_FOLDER}/Exam Authorization Slip.html"
+        out_bytes = _sanitize_statement_html(stmt_html)
+        fmt = "html"
+
+    target = ensure_study_path_within_root(root, rel_posix)
+    atomic_write_bytes(target, out_bytes)
+    return {
+        "ok": True,
+        "relative_path": rel_posix,
+        "size_bytes": len(out_bytes),
+        "format": fmt,
+    }
+
+
 def fetch_portal_timetables(client: httpx.Client) -> dict[str, Any]:
     """Fetch and parse class and final exam timetables using an authenticated portal httpx.Client."""
     warnings: list[str] = []
@@ -412,10 +564,13 @@ def fetch_portal_timetables(client: httpx.Client) -> dict[str, Any]:
         class_html = _fetch_portal_page_following_frames(client, CLASS_TIMETABLE_URL)
         classes = parse_class_timetable_html(class_html)
         if not classes:
-            warnings.append(
-                "No class timetable rows were recognized from UTAR Portal. "
-                "If the portal uses a custom layout, save timetable.html so the parser can be tuned."
-            )
+            if _detect_locked_message(class_html):
+                warnings.append("Class timetable is currently locked or not yet released on UTAR Portal.")
+            else:
+                warnings.append(
+                    "No class timetable rows were recognized from UTAR Portal. "
+                    "If the portal uses a custom layout, save timetable.html so the parser can be tuned."
+                )
     except SessionExpiredError:
         raise
     except (httpx.HTTPError, ValueError) as exc:
@@ -424,6 +579,23 @@ def fetch_portal_timetables(client: httpx.Client) -> dict[str, Any]:
     try:
         exam_html = _fetch_portal_page_following_frames(client, EXAM_TIMETABLE_URL)
         exams = parse_exam_timetable_html(exam_html)
+        if not exams:
+            index_html = _fetch_portal_page_following_frames(client, EXAM_TIMETABLE_INDEX_URL)
+            exams = parse_exam_timetable_html(index_html)
+            if not exams:
+                idx_soup = BeautifulSoup(index_html, "html.parser")
+                view_link = idx_soup.select_one('a[href*="examTimetableView.jsp"]')
+                if view_link is not None and view_link.get("href"):
+                    linked_url = urljoin(EXAM_TIMETABLE_INDEX_URL, str(view_link.get("href")))
+                    linked_html = _fetch_portal_page_following_frames(client, linked_url)
+                    exams = parse_exam_timetable_html(linked_html)
+        if not exams:
+            auth_resp = _portal_fetch_guard(client, "GET", AUTH_SLIP_URL)
+            auth_resp.raise_for_status()
+            auth_html = _decode_portal_html(auth_resp)
+            if is_portal_login_page_html(auth_html):
+                raise SessionExpiredError("UTAR Student Intranet session expired while checking exam authorization slip.")
+            exams = parse_exam_timetable_html(auth_html)
         if not exams:
             warnings.append(
                 "No final exam timetable rows were found (exams may not be released yet, or layout differed)."

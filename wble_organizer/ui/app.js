@@ -495,7 +495,7 @@
       if (byId("btn-pyp-download-all")) {
         byId("btn-pyp-download-all").disabled = !configured;
       }
-      ["btn-open-migrate-modal", "btn-fetch-timetable", "btn-export-deadlines-ics", "btn-export-timetable-ics", "btn-pdf-search", "btn-export-revision"].forEach(function (id) {
+      ["btn-open-migrate-modal", "btn-download-auth-slip", "btn-fetch-timetable", "btn-export-deadlines-ics", "btn-export-timetable-ics", "btn-pdf-search", "btn-export-revision"].forEach(function (id) {
         const b = byId(id);
         if (b) {
           b.disabled = !configured;
@@ -1777,6 +1777,27 @@
     }
   }
 
+  async function handleDownloadAuthSlip() {
+    const btn = byId("btn-download-auth-slip");
+    setButtonLoading(btn, true, "Downloading...", "Download Exam Auth Slip");
+    try {
+      const res = await api().download_exam_auth_slip(true);
+      if (res.cancelled) {
+        showToast(res.message || "Portal sign-in cancelled.", "warning");
+      } else if (!res.ok) {
+        showToast(res.message || "Exam Authorization Slip is not available yet.", "warning");
+      } else {
+        state.dirty.files = true;
+        showToast("Saved Exam Authorization Slip to " + res.relative_path, "success");
+      }
+      await refreshState();
+    } catch (err) {
+      showToast("Couldn't download Exam Authorization Slip: " + formatError(err), "danger");
+    } finally {
+      setButtonLoading(btn, false, "Downloading...", "Download Exam Auth Slip");
+    }
+  }
+
   async function handleExportTimetableIcs() {
     try {
       const res = await api().export_timetable_ics("all");
@@ -2580,6 +2601,7 @@
     });
     byId("btn-export-deadlines-ics").addEventListener("click", handleExportDeadlinesIcs);
     byId("btn-fetch-timetable").addEventListener("click", handleFetchTimetable);
+    byId("btn-download-auth-slip").addEventListener("click", handleDownloadAuthSlip);
     byId("btn-export-timetable-ics").addEventListener("click", handleExportTimetableIcs);
     byId("btn-export-revision").addEventListener("click", handleExportRevisionSummary);
     byId("btn-revision-open-edge").addEventListener("click", function () {

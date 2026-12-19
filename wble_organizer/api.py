@@ -69,6 +69,7 @@ from wble_organizer.paths import (
 from wble_organizer.pdf_merger import migrate_pdf_annotations
 from wble_organizer.portal_timetable import (
     build_timetable_ics_events,
+    download_exam_auth_slip as portal_download_exam_auth_slip,
     fetch_portal_timetables,
     load_timetable,
     save_timetable,
@@ -1521,6 +1522,28 @@ class OrganizerApi:
                 raise
             save_timetable(root, data)
             return {"ok": True, "cancelled": False, "timetable": data}
+
+    def download_exam_auth_slip(self, open_after: bool = True) -> dict[str, Any]:
+        """Download the UTAR Exam Authorization Slip into `UTAR Exams/` using the portal WebView2 session."""
+        with self._exclusive_operation():
+            root, _ = self._require_config()
+            client = self._ensure_portal_client()
+            if client is None:
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "message": "UTAR Student Intranet sign-in was cancelled.",
+                }
+            try:
+                res = portal_download_exam_auth_slip(client, root)
+            except SessionExpiredError:
+                self._reset_portal_client()
+                raise
+            res["cancelled"] = False
+            if res.get("ok") and open_after:
+                abs_out = ensure_study_path_within_root(root, res["relative_path"])
+                self._open_abs_in_edge(abs_out)
+            return res
 
     def export_timetable_ics(self, kind: str = "all") -> dict[str, Any]:
         """Export saved UTAR class/exam timetable entries to an `.ics` calendar file and reveal it in Explorer."""

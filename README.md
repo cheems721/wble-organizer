@@ -17,7 +17,7 @@ Instead of manually clicking through every course each week to download slides a
 - **Study Hub (`Alt+4`):**
   - **Search PDFs & Notes:** Incremental local SQLite FTS5 index across slide text, past year papers, and Edge sticky notes—click **Open Page in Edge** to jump straight to `#page=N`.
   - **Notices & MS Teams Codes:** Automatically extracts per-course MS Teams codes (click to copy), test dates, replacement classes, cancellations, and assignment deadlines from WBLE pages, with one-click `.ics` calendar export.
-  - **UTAR Class & Final Exam Timetable:** Reuses your `portal.utar.edu.my` WebView2 session to fetch class and main exam timetables and export recurring `.ics` events.
+  - **UTAR Class & Final Exam Timetable:** Reuses your `portal.utar.edu.my` WebView2 session to fetch class and main exam timetables (`examTimetableView.jsp?status=M`, with fallback to `authSlip.jsp`), download your **Exam Authorization Slip** straight into `UTAR Exams/`, and export recurring `.ics` events.
   - **One-Click Revision Summary:** Compiles all Edge highlights and sticky notes in a course folder into a clean Markdown (`.md`) or printable, CSP-safe HTML (`.html`) exam revision sheet.
 - **Sticky deletions & Ignored drawer:** Delete irrelevant notices or other-cohort files once and they stay skipped on future pulls—with one-click restore anytime under **Ignored WBLE Items**.
 - **Full-folder Laptop ↔ Home PC sync:** Syncs both WBLE files and your own notes, drafts, unzipped slides, and custom subfolders through a private GitHub repo, with a 95 MB pre-commit guard and automatic `.gitignore` for Office/Windows temp files.

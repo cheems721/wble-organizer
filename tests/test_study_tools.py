@@ -31,10 +31,14 @@ from wble_organizer.manifest import COURSES_REL_PATH, save_courses
 from wble_organizer.models import Course, FileLockedError, SessionExpiredError
 from wble_organizer.pdf_merger import migrate_pdf_annotations
 from wble_organizer.portal_timetable import (
+    AUTH_SLIP_URL,
     CLASS_TIMETABLE_URL,
+    EXAM_TIMETABLE_INDEX_URL,
     EXAM_TIMETABLE_URL,
     TIMETABLE_REL_PATH,
     build_timetable_ics_events,
+    download_exam_auth_slip,
+    extract_auth_slip_statement_url,
     fetch_portal_timetables,
     parse_class_timetable_html,
     parse_exam_timetable_html,
@@ -494,7 +498,13 @@ def test_fetch_portal_timetables_follows_frame_and_detects_expiry() -> None:
             return httpx.Response(200, text=content)
         if u == EXAM_TIMETABLE_URL:
             return httpx.Response(200, text="<html><body><p>No exam released</p></body></html>")
+        if u == EXAM_TIMETABLE_INDEX_URL:
+            return httpx.Response(200, text="<html><body><p>Not open yet</p></body></html>")
+        if u == AUTH_SLIP_URL:
+            return httpx.Response(200, text="<html><body><p>No record</p></body></html>")
         raise AssertionError(f"Unexpected URL: {u}")
+
+    assert EXAM_TIMETABLE_URL == "https://portal.utar.edu.my/stuIntranet/examination/examTimetable/examTimetableView.jsp?status=M"
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         data = fetch_portal_timetables(client)
@@ -508,6 +518,111 @@ def test_fetch_portal_timetables_follows_frame_and_detects_expiry() -> None:
     with httpx.Client(transport=httpx.MockTransport(expired_handler)) as client:
         with pytest.raises(SessionExpiredError):
             fetch_portal_timetables(client)
+
+
+def test_locked_class_timetable_and_exam_fallbacks() -> None:
+    auth_html_with_exam = """
+    <html><body><table>
+      <tr><th>Date</th><th>Time</th><th>Unit</th><th>Description</th><th>Venue</th><th>Seat</th></tr>
+      <tr><td>20/01/2027</td><td>02:00 PM - 04:00 PM</td><td>UECM1723</td><td>Math Tech</td><td>KB206</td><td>B05</td></tr>
+    </table></body></html>
+    """
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == CLASS_TIMETABLE_URL:
+            return httpx.Response(200, text="<html><body><p>Timetable is currently not available yet.</p></body></html>")
+        if u == EXAM_TIMETABLE_URL:
+            return httpx.Response(200, text="<html><body><p>Empty</p></body></html>")
+        if u == EXAM_TIMETABLE_INDEX_URL:
+            return httpx.Response(200, text="<html><body><p>Empty index</p></body></html>")
+        if u == AUTH_SLIP_URL:
+            return httpx.Response(200, text=auth_html_with_exam)
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        data = fetch_portal_timetables(client)
+    assert data["classes"] == []
+    assert any("locked or not yet released" in w for w in data["warnings"])
+    assert len(data["exams"]) == 1
+    assert data["exams"][0]["date_iso"] == "2027-01-20"
+    assert data["exams"][0]["seat"] == "B05"
+
+
+def test_extract_and_download_exam_auth_slip(tmp_path: Path) -> None:
+    expected = (
+        "https://portal.utar.edu.my/stuIntranet/examination/authorizationSlip/"
+        "getStatement.jsp?fkey=AAA&fkey2=BBB&fkey3=CCC"
+    )
+    assert extract_auth_slip_statement_url(
+        '<a href="getStatement.jsp?fkey=AAA&amp;fkey2=BBB&amp;fkey3=CCC">Slip</a>'
+    ) == expected
+    assert extract_auth_slip_statement_url(
+        '<iframe src="getStatement.jsp?fkey=AAA&amp;fkey2=BBB&amp;fkey3=CCC"></iframe>'
+    ) == expected
+    assert extract_auth_slip_statement_url(
+        '<form action="getStatement.jsp"><input name="fkey" value="AAA">'
+        '<input name="fkey2" value="BBB"><input name="fkey3" value="CCC"></form>'
+    ) == expected
+    assert extract_auth_slip_statement_url(
+        "<script>window.open('getStatement.jsp?fkey=AAA&fkey2=BBB&fkey3=CCC');</script>"
+    ) == expected
+    # Refuse non-portal host
+    assert extract_auth_slip_statement_url(
+        '<a href="https://evil.example/getStatement.jsp?fkey=AAA">Bad</a>'
+    ) is None
+
+    def pdf_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == AUTH_SLIP_URL:
+            return httpx.Response(200, text='<a href="getStatement.jsp?fkey=AAA&amp;fkey2=BBB&amp;fkey3=CCC">View</a>')
+        if "getStatement.jsp" in u:
+            return httpx.Response(200, content=b"%PDF-1.4 auth slip", headers={"content-type": "application/pdf"})
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    with httpx.Client(transport=httpx.MockTransport(pdf_handler)) as client:
+        res_pdf = download_exam_auth_slip(client, tmp_path)
+    assert res_pdf["ok"] is True
+    assert res_pdf["format"] == "pdf"
+    assert res_pdf["relative_path"] == "UTAR Exams/Exam Authorization Slip.pdf"
+    assert (tmp_path / res_pdf["relative_path"]).read_bytes() == b"%PDF-1.4 auth slip"
+    assert "fkey=" not in json.dumps(res_pdf)
+
+    def html_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == AUTH_SLIP_URL:
+            return httpx.Response(200, text="<script>open('getStatement.jsp?fkey=AAA&fkey2=BBB&fkey3=CCC');</script>")
+        if "getStatement.jsp" in u:
+            return httpx.Response(
+                200,
+                text="<html><head><title>Slip</title></head><body onload='evil()'><script>alert(1)</script><p>Seat A1</p></body></html>",
+                headers={"content-type": "text/html"},
+            )
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    with httpx.Client(transport=httpx.MockTransport(html_handler)) as client:
+        res_html = download_exam_auth_slip(client, tmp_path)
+    assert res_html["ok"] is True
+    assert res_html["format"] == "html"
+    saved_html = (tmp_path / res_html["relative_path"]).read_text(encoding="utf-8")
+    assert "Content-Security-Policy" in saved_html
+    assert "<script" not in saved_html.lower()
+    assert "onload=" not in saved_html.lower()
+    assert "Seat A1" in saved_html
+
+    def empty_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html><body><p>Not available yet</p></body></html>")
+
+    with httpx.Client(transport=httpx.MockTransport(empty_handler)) as client:
+        res_empty = download_exam_auth_slip(client, tmp_path)
+    assert res_empty["ok"] is False
+
+    def expired_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text='<html><body><input type="password" name="reqPassword"></body></html>')
+
+    with httpx.Client(transport=httpx.MockTransport(expired_handler)) as client:
+        with pytest.raises(SessionExpiredError):
+            download_exam_auth_slip(client, tmp_path)
 
 
 def test_git_sync_auto_resolves_course_intel_and_timetable(tmp_path: Path) -> None:
