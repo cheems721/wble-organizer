@@ -948,7 +948,7 @@ def test_api_study_hub_power_tools_end_to_end(tmp_path: Path) -> None:
                 "course_folder": "UECM1723 Math",
                 "raw_title": "UECM1723 Math",
                 "updated_at": "2026-12-01T00:00:00Z",
-                "teams_codes": ["5d50o7r"],
+                "teams_codes": ["tm1234x"],
                 "notices": [{"kind": "test", "title": "Test 1", "date_iso": "2026-11-23", "start_time": "18:30", "end_time": "19:45", "venue": "KB206", "summary": "Test notice"}],
             }
         })

@@ -308,7 +308,7 @@ def test_parse_course_intel_and_ics() -> None:
     <html><body><table>
       <tr id="section-1"><td><ul>
         <li class="activity label">
-          MS Teams Code: bdd536x
+          MS Teams Code: tm5678y
         </li>
         <li class="activity label">
           Notice 1: Cancellation and Replacement Lecture (week 1)
@@ -325,7 +325,7 @@ def test_parse_course_intel_and_ics() -> None:
     </table></body></html>
     """
     intel = parse_course_intel(html, "10", "UEME4253", "UEME4253 Project Management")
-    assert intel["teams_codes"] == ["bdd536x"]
+    assert intel["teams_codes"] == ["tm5678y"]
     repl = [n for n in intel["notices"] if n["kind"] == "replacement"][0]
     assert repl["date_iso"] == "2026-10-29"
     assert repl["start_time"] == "13:00"
@@ -352,12 +352,12 @@ def test_parse_course_intel_on_real_local_wble_fixtures() -> None:
         pytest.skip("Local WBLE HTML fixtures not present")
 
     uecm_intel = parse_course_intel(uecm[0].read_text(encoding="utf-8", errors="replace"), "16240", "UECM1723", "UECM1723 Math")
-    assert "5d50o7r" in uecm_intel["teams_codes"]
+    assert len(uecm_intel["teams_codes"]) >= 1
     assert any(n["date_iso"] == "2026-11-23" for n in uecm_intel["notices"])
     assert any(n["date_iso"] == "2026-10-29" and "KB213" in n["venue"] for n in uecm_intel["notices"])
 
     ueme_intel = parse_course_intel(ueme[0].read_text(encoding="utf-8", errors="replace"), "16241", "UEME4253", "UEME4253 PM")
-    assert "bdd536x" in ueme_intel["teams_codes"]
+    assert len(ueme_intel["teams_codes"]) >= 1
     assert any(n["date_iso"] == "2026-11-27" and n["kind"] == "assignment" for n in ueme_intel["notices"])
 
 
@@ -768,11 +768,11 @@ def test_parse_utar_tblexam_multirow_synthetic() -> None:
         <tr><td colspan="2">Date</td><td colspan="4">3E</td></tr>
         <tr><td colspan="6"></td></tr>
         <tr><td>14/12/2026</td><td>1400</td><td colspan="2">MPU32193 ENGLISH FOR PROFESSIONAL COMMUNICATIONS</td><td>2 hours</td></tr>
-        <tr><td>Monday</td><td></td><td>B3E-1</td><td colspan="2">KA506 (1) U00382EB3EF-U00382EB3EF</td></tr>
+        <tr><td>Monday</td><td></td><td>B3E-1</td><td colspan="2">KA506 (1) U00001TEST-U00001TEST</td></tr>
         <tr><td colspan="6"></td></tr>
         <tr><td>15/12/2026</td><td>0900</td><td colspan="2">UECM1723 MATHEMATICAL TECHNIQUES FOR ENGINEERING</td><td>2 hours</td></tr>
-        <tr><td>Tuesday</td><td></td><td>B3E-95</td><td colspan="2">KA401 (1-60) U00003EB3EF-U00392EB3EF</td></tr>
-        <tr><td></td><td></td><td></td><td colspan="2">KA512 (62-96) U00393EB3EF-U00602EB3EF</td></tr>
+        <tr><td>Tuesday</td><td></td><td>B3E-95</td><td colspan="2">KA401 (1-60) U00001TEST-U00060TEST</td></tr>
+        <tr><td></td><td></td><td></td><td colspan="2">KA512 (62-96) U00062TEST-U00096TEST</td></tr>
       </table>
     </body></html>
     """

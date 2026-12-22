@@ -34,13 +34,16 @@ Instead of manually clicking through every course each week to download slides a
 - Python 3.11+ (`python --version`)
 - Git for Windows (`git --version`)
 
-### Option 1: Double-click launcher (fastest)
+### Option 1: Download the ready-to-run `.exe` (easiest, no Python required)
+Download the latest **`WBLE.Organizer.exe`** from **[GitHub Releases](https://github.com/cheems721/wble-organizer/releases/latest)** and double-click it to run (only Edge WebView2 and Git for Windows are needed for sync).
+
+### Option 2: Double-click launcher (run from source)
 Double-click **[`Launch WBLE Organizer.bat`](Launch%20WBLE%20Organizer.bat)**.
 - On the first run, it automatically creates `.venv`, installs dependencies, and opens WBLE Organizer with no terminal window left open.
 - You can right-click `Launch WBLE Organizer.bat` → **Create shortcut** and pin it to your Desktop.
 
-### Option 2: Build a standalone `.exe`
-If you prefer a single portable `.exe` file:
+### Option 3: Build a standalone `.exe`
+If you prefer to build your own single portable `.exe` file:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
@@ -48,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
 
 This creates `dist\WBLE Organizer.exe`, which you can double-click or move anywhere on Windows.
 
-### Option 3: Run from PowerShell
+### Option 4: Run from PowerShell
 
 ```powershell
 python -m venv .venv
@@ -131,3 +134,9 @@ To test live UTAR WBLE login and cookie extraction from the terminal:
 ```powershell
 .venv\Scripts\python scripts/spike_wble_login.py
 ```
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
